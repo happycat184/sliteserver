@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import math
 import random
-from pathlib import Path
 
+from .mc_resources import mc_data_dir
 from .terrain_gen import OCEAN_BIOMES, TerrainGenerator
 
 # Biomes with no "creature" category pack spawns (chunk generation section + rivers).
@@ -84,16 +84,7 @@ def _block_state_to_name() -> dict[int, str]:
     if _STATE_TO_BLOCK_NAME is not None:
         return _STATE_TO_BLOCK_NAME
     out: dict[int, str] = {}
-    path = (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "blocks.json"
-    )
+    path = mc_data_dir() / "blocks.json"
     if path.is_file():
         try:
             for b in json.loads(path.read_text(encoding="utf-8")):

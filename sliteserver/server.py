@@ -45,12 +45,30 @@ from .world_storage import (
     save_chunk_column,
 )
 from .declare_commands import build_declare_commands
+from .mc_resources import mc_data_dir
 from .recipe_sync import login_recipe_sync_packets
 from .inventory_slots import (
+    PLAYER_INV_ARMOR_BOOTS,
+    PLAYER_INV_ARMOR_CHEST,
+    PLAYER_INV_ARMOR_HELMET,
+    PLAYER_INV_ARMOR_LEGGINGS,
+    PLAYER_INV_HOTBAR_FIRST,
+    PLAYER_INV_HOTBAR_LAST,
+    PLAYER_INV_OFFHAND,
+    PLAYER_INV_SLOT_COUNT,
+    PLAYER_INV_STORAGE_FIRST,
+    PLAYER_INV_STORAGE_LAST,
     encode_slot_bytes,
     hotbar_network_slot_index,
     item_max_stack,
     try_merge_into_hotbar,
+    try_merge_into_storage,
+)
+from .inventory_click import (
+    CHEST_GUI_SLOT_COUNT,
+    apply_player_inventory_click,
+    chest_gui_slot_to_player_protocol_slot,
+    parse_click_container_header,
 )
 from .mob_loot import drop_items_for_mob, mob_default_health
 from .protocol.codec import PacketCodec
@@ -356,11 +374,10 @@ def _block_default_state_lookup(name: str) -> int | None:
     global _BLOCK_DEFAULT_STATE_CACHE
     if _BLOCK_DEFAULT_STATE_CACHE is None:
         merged: dict[str, int] = dict(_FALLBACK_BLOCK_DEFAULT_STATE)
-        root = Path(__file__).resolve().parent.parent.parent / "node_modules"
-        root = root / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.4" / "blocks.json"
-        if root.is_file():
+        bp = mc_data_dir() / "blocks.json"
+        if bp.is_file():
             try:
-                for b in json.loads(root.read_text(encoding="utf-8")):
+                for b in json.loads(bp.read_text(encoding="utf-8")):
                     n = str(b["name"])
                     ds = int(b["defaultState"])
                     merged[n] = ds
@@ -386,8 +403,7 @@ def _item_registry_name(item_id: int) -> str | None:
     global _ITEM_ID_TO_NAME
     if _ITEM_ID_TO_NAME is None:
         merged: dict[int, str] = {}
-        root = Path(__file__).resolve().parent.parent.parent / "node_modules"
-        path = root / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.4" / "items.json"
+        path = mc_data_dir() / "items.json"
         if path.is_file():
             try:
                 for it in json.loads(path.read_text(encoding="utf-8")):
@@ -983,6 +999,23 @@ class SLiteServer:
             player_state["hotbar_item_count"] = [
                 int(cnts[i]) if i < len(cnts) else 0 for i in range(9)
             ]
+        if "storage_item_id" in loaded and "storage_item_count" in loaded:
+            ids = loaded["storage_item_id"]
+            cnts = loaded["storage_item_count"]
+            player_state["storage_item_id"] = [ids[i] if i < len(ids) else None for i in range(27)]
+            player_state["storage_item_count"] = [
+                int(cnts[i]) if i < len(cnts) else 0 for i in range(27)
+            ]
+        if "armor_item_id" in loaded and "armor_item_count" in loaded:
+            ids = loaded["armor_item_id"]
+            cnts = loaded["armor_item_count"]
+            player_state["armor_item_id"] = [ids[i] if i < len(ids) else None for i in range(4)]
+            player_state["armor_item_count"] = [
+                int(cnts[i]) if i < len(cnts) else 0 for i in range(4)
+            ]
+        if "offhand_item_id" in loaded:
+            player_state["offhand_item_id"] = loaded.get("offhand_item_id")
+            player_state["offhand_item_count"] = int(loaded.get("offhand_item_count", 0))
 
     def _handle_play_phase3_minimal(
         self, codec: PacketCodec, player_name: str, player_uuid: uuid.UUID
@@ -1032,6 +1065,14 @@ class SLiteServer:
             "_keepalive_emit": {"last": time.time(), "next_id": 1},
             "hotbar_item_id": [None] * 9,
             "hotbar_item_count": [0] * 9,
+            "storage_item_id": [None] * 27,
+            "storage_item_count": [0] * 27,
+            "armor_item_id": [None] * 4,
+            "armor_item_count": [0] * 4,
+            "offhand_item_id": None,
+            "offhand_item_count": 0,
+            "inv_cursor_item_id": None,
+            "inv_cursor_item_count": 0,
             "selected_hotbar": 0,
             "_pq_seq": itertools.count(),
             "_chunk_sync_deferred": False,
@@ -1066,7 +1107,7 @@ class SLiteServer:
         )
         self._send_player_abilities(codec, player_state)
         self._send_health_and_experience(codec, player_state)
-        self._sync_player_hotbar(codec, player_state)
+        self._sync_player_inventory_full(codec, player_state)
         self._send_declare_commands(codec)
         if self.config.sync_recipes:
             for pid, payload in login_recipe_sync_packets():
@@ -1232,6 +1273,99 @@ class SLiteServer:
         for i in range(9):
             self._send_hotbar_set_slot(codec, player_state, i)
 
+    def _item_stack_at_protocol_slot(
+        self, player_state: dict, protocol_slot: int
+    ) -> tuple[int | None, int]:
+        """Return ``(item_id, count)`` for player inventory window slot index (0–45)."""
+        if protocol_slot <= 4:
+            return None, 0
+        if protocol_slot == PLAYER_INV_ARMOR_BOOTS:
+            i = 0
+        elif protocol_slot == PLAYER_INV_ARMOR_LEGGINGS:
+            i = 1
+        elif protocol_slot == PLAYER_INV_ARMOR_CHEST:
+            i = 2
+        elif protocol_slot == PLAYER_INV_ARMOR_HELMET:
+            i = 3
+        else:
+            i = -1
+        if 0 <= i <= 3:
+            aids = player_state.get("armor_item_id") or [None] * 4
+            acnts = player_state.get("armor_item_count") or [0] * 4
+            hid = aids[i] if i < len(aids) else None
+            cnt = int(acnts[i]) if i < len(acnts) else 0
+            if hid is None or cnt <= 0:
+                return None, 0
+            return int(hid), cnt
+        if PLAYER_INV_STORAGE_FIRST <= protocol_slot <= PLAYER_INV_STORAGE_LAST:
+            idx = protocol_slot - PLAYER_INV_STORAGE_FIRST
+            sids = player_state.get("storage_item_id") or [None] * 27
+            scnts = player_state.get("storage_item_count") or [0] * 27
+            hid = sids[idx] if idx < len(sids) else None
+            cnt = int(scnts[idx]) if idx < len(scnts) else 0
+            if hid is None or cnt <= 0:
+                return None, 0
+            return int(hid), cnt
+        if PLAYER_INV_HOTBAR_FIRST <= protocol_slot <= PLAYER_INV_HOTBAR_LAST:
+            hi = protocol_slot - PLAYER_INV_HOTBAR_FIRST
+            hids = player_state.get("hotbar_item_id") or [None] * 9
+            hcnts = player_state.get("hotbar_item_count") or [0] * 9
+            hid = hids[hi] if hi < len(hids) else None
+            cnt = int(hcnts[hi]) if hi < len(hcnts) else 0
+            if hid is None or cnt <= 0:
+                return None, 0
+            return int(hid), cnt
+        if protocol_slot == PLAYER_INV_OFFHAND:
+            oid = player_state.get("offhand_item_id")
+            oc = int(player_state.get("offhand_item_count", 0))
+            if oid is None or oc <= 0:
+                return None, 0
+            return int(oid), oc
+        return None, 0
+
+    def _encode_carried_slot(self, player_state: dict) -> bytes:
+        """Trailing ``Slot`` for ``ClientboundContainerSetContentPacket`` (cursor / carried item)."""
+        cid = player_state.get("inv_cursor_item_id")
+        cc = int(player_state.get("inv_cursor_item_count", 0))
+        if cid is None or cc <= 0:
+            return encode_slot_bytes(None, 0)
+        return encode_slot_bytes(int(cid), cc)
+
+    def _send_player_protocol_slot(
+        self, codec: PacketCodec, player_state: dict, protocol_slot: int
+    ) -> None:
+        st = int(player_state["inventory_state_id"])
+        player_state["inventory_state_id"] = st + 1
+        hid, cnt = self._item_stack_at_protocol_slot(player_state, protocol_slot)
+        if hid is None or cnt <= 0:
+            slot_b = encode_slot_bytes(None, 0)
+        else:
+            slot_b = encode_slot_bytes(int(hid), cnt)
+        body = (
+            PacketCodec.write_varint(0)
+            + PacketCodec.write_varint(st)
+            + struct.pack(">h", protocol_slot)
+            + slot_b
+        )
+        codec.send_packet(PLAY_CB_SET_SLOT, bytes(body))
+
+    def _sync_player_inventory_full(self, codec: PacketCodec, player_state: dict) -> None:
+        """Single WINDOW_ITEMS for survival inventory (crafting + armor + main + hotbar + offhand)."""
+        st = int(player_state["inventory_state_id"])
+        player_state["inventory_state_id"] = st + 1
+        body = bytearray()
+        body += PacketCodec.write_varint(0)
+        body += PacketCodec.write_varint(st)
+        body += PacketCodec.write_varint(PLAYER_INV_SLOT_COUNT)
+        for slot in range(PLAYER_INV_SLOT_COUNT):
+            hid, cnt = self._item_stack_at_protocol_slot(player_state, slot)
+            if hid is None or cnt <= 0:
+                body += encode_slot_bytes(None, 0)
+            else:
+                body += encode_slot_bytes(int(hid), cnt)
+        body += self._encode_carried_slot(player_state)
+        codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+
     def _send_declare_commands(self, codec: PacketCodec) -> None:
         if not self.config.enable_commands:
             return
@@ -1255,22 +1389,9 @@ class SLiteServer:
             self._spawn_item_drop_entity(codec, player_state, wx, wy, wz, iid, stack_count=cnt)
 
     def _send_hotbar_set_slot(self, codec: PacketCodec, player_state: dict, hotbar_index: int) -> None:
-        st = int(player_state["inventory_state_id"])
-        player_state["inventory_state_id"] = st + 1
-        net_slot = hotbar_network_slot_index(hotbar_index)
-        hid = player_state["hotbar_item_id"][hotbar_index]
-        cnt = int(player_state["hotbar_item_count"][hotbar_index])
-        if hid is None or cnt <= 0:
-            slot_b = encode_slot_bytes(None, 0)
-        else:
-            slot_b = encode_slot_bytes(int(hid), cnt)
-        body = (
-            PacketCodec.write_varint(0)
-            + PacketCodec.write_varint(st)
-            + struct.pack(">h", net_slot)
-            + slot_b
+        self._send_player_protocol_slot(
+            codec, player_state, hotbar_network_slot_index(hotbar_index)
         )
-        codec.send_packet(PLAY_CB_SET_SLOT, bytes(body))
 
     def _pickup_nearby_item_entities(self, codec: PacketCodec, player_state: dict) -> None:
         if player_state.get("gamemode") == "spectator":
@@ -1282,6 +1403,8 @@ class SLiteServer:
         r2 = r_pick * r_pick
         ids = player_state["hotbar_item_id"]
         cnts = player_state["hotbar_item_count"]
+        s_ids = player_state["storage_item_id"]
+        s_cnts = player_state["storage_item_count"]
         new_list: list[dict] = []
         for ent in player_state.get("_world_entities") or []:
             if ent.get("kind") != "item":
@@ -1296,6 +1419,9 @@ class SLiteServer:
             item_id = int(ent["item_id"])
             stack_sz = max(1, int(ent.get("count", 1)))
             updates, leftover = try_merge_into_hotbar(ids, cnts, item_id, stack_sz)
+            updates_st: list[tuple[int, int]] = []
+            if leftover > 0:
+                updates_st, leftover = try_merge_into_storage(s_ids, s_cnts, item_id, leftover)
             picked = stack_sz - leftover
             if picked <= 0:
                 new_list.append(ent)
@@ -1312,6 +1438,14 @@ class SLiteServer:
                     continue
                 seen.add(si)
                 self._send_hotbar_set_slot(codec, player_state, si)
+            seen_st: set[int] = set()
+            for si, _ in updates_st:
+                if si in seen_st:
+                    continue
+                seen_st.add(si)
+                self._send_player_protocol_slot(
+                    codec, player_state, PLAYER_INV_STORAGE_FIRST + si
+                )
             if leftover > 0:
                 ent["count"] = leftover
                 meta = self._encode_item_entity_metadata(item_id, leftover)
@@ -2012,7 +2146,6 @@ class SLiteServer:
             item_nm = _item_registry_name(held_id)
             if not item_nm:
                 return
-            root = Path(__file__).resolve().parents[2]
             # Redstone dust: shape comes from neighbors (palette encoding via build_wire_state_for_cell).
             if item_nm == "redstone":
                 place_state = build_wire_state_for_cell(self._world, nx, ny, nz, 0)
@@ -2023,7 +2156,6 @@ class SLiteServer:
                     direction,
                     (rx, ry, rz),
                     (nx, ny, nz),
-                    root,
                 )
             if place_state is None:
                 return
@@ -2170,7 +2302,11 @@ class SLiteServer:
             + title_bytes
         )
         codec.send_packet(PLAY_CB_OPEN_WINDOW, body)
-        self._send_container_window_items(codec, player_state, wid, container_slot_count)
+        if menu_type_id == MENU_GENERIC_9X3 and container_slot_count == 27:
+            player_state["open_window_slots"] = CHEST_GUI_SLOT_COUNT
+            self._send_chest_9x3_combined_window_items(codec, player_state, wid)
+        else:
+            self._send_container_window_items(codec, player_state, wid, container_slot_count)
 
     def _open_chest_window(self, codec: PacketCodec, player_state: dict, bx: int, by: int, bz: int) -> None:
         self._open_menu_window(
@@ -2200,7 +2336,31 @@ class SLiteServer:
         body += PacketCodec.write_varint(slot_count)
         for _ in range(slot_count):
             body += PacketCodec.write_varint(0)
-        body += PacketCodec.write_varint(0)
+        body += self._encode_carried_slot(player_state)
+        codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+
+    def _send_chest_9x3_combined_window_items(
+        self, codec: PacketCodec, player_state: dict, window_id: int
+    ) -> None:
+        """27 chest + 27 player main + 9 hotbar (slots 0–62); chest slots empty for now."""
+        st = int(player_state["inventory_state_id"])
+        player_state["inventory_state_id"] = st + 1
+        body = bytearray()
+        body += PacketCodec.write_varint(window_id)
+        body += PacketCodec.write_varint(st)
+        body += PacketCodec.write_varint(CHEST_GUI_SLOT_COUNT)
+        for chest_slot in range(CHEST_GUI_SLOT_COUNT):
+            if chest_slot <= 26:
+                body += encode_slot_bytes(None, 0)
+            elif 27 <= chest_slot <= 53:
+                ps_slot = PLAYER_INV_STORAGE_FIRST + (chest_slot - 27)
+                hid, cnt = self._item_stack_at_protocol_slot(player_state, ps_slot)
+                body += encode_slot_bytes(hid, cnt)
+            else:
+                ps_slot = PLAYER_INV_HOTBAR_FIRST + (chest_slot - 54)
+                hid, cnt = self._item_stack_at_protocol_slot(player_state, ps_slot)
+                body += encode_slot_bytes(hid, cnt)
+        body += self._encode_carried_slot(player_state)
         codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
 
     def _handle_close_window(self, payload: bytes, player_state: dict) -> None:
@@ -2212,18 +2372,44 @@ class SLiteServer:
         player_state["open_window_id"] = None
         player_state["open_chest_pos"] = None
         player_state["open_window_slots"] = None
+        player_state["inv_cursor_item_id"] = None
+        player_state["inv_cursor_item_count"] = 0
 
     def _handle_window_click(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
-        if player_state["open_window_id"] is None:
-            return
         try:
-            window_id = PacketCodec.read_varint(io.BytesIO(payload))
+            window_id, state_id, slot, button, mode = parse_click_container_header(payload)
         except Exception:
             return
-        if window_id != player_state["open_window_id"]:
+        expect = int(player_state["inventory_state_id"])
+        if state_id != expect:
+            if player_state.get("open_window_id") is None:
+                self._sync_player_inventory_full(codec, player_state)
+            else:
+                ow = int(player_state["open_window_id"])
+                self._send_chest_9x3_combined_window_items(codec, player_state, ow)
             return
-        slots = player_state.get("open_window_slots") or 27
-        self._send_container_window_items(codec, player_state, window_id, int(slots))
+
+        changed = False
+        if window_id == 0:
+            changed = apply_player_inventory_click(player_state, slot, button, mode)
+        elif window_id == player_state.get("open_window_id"):
+            mapped = chest_gui_slot_to_player_protocol_slot(slot)
+            if mapped is not None:
+                changed = apply_player_inventory_click(player_state, mapped, button, mode)
+            else:
+                ow = int(player_state["open_window_id"])
+                self._send_chest_9x3_combined_window_items(codec, player_state, ow)
+                return
+        else:
+            return
+
+        if not changed:
+            return
+        if player_state.get("open_window_id") is None:
+            self._sync_player_inventory_full(codec, player_state)
+        else:
+            ow = int(player_state["open_window_id"])
+            self._send_chest_9x3_combined_window_items(codec, player_state, ow)
 
     def _apply_serverbound_look(self, payload: bytes, player_state: dict) -> None:
         if len(payload) < 9:

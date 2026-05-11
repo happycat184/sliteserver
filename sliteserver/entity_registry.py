@@ -12,18 +12,11 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from .mc_resources import mc_data_dir
+
 
 def _entities_json_path() -> Path:
-    return (
-        Path(__file__).resolve().parents[2]
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "entities.json"
-    )
+    return mc_data_dir() / "entities.json"
 
 
 @lru_cache(maxsize=1)

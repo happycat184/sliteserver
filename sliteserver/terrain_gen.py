@@ -1,7 +1,7 @@
 """
 Overworld terrain for Java 1.21.x (SLiteServer).
 
-Block ids come from ``minecraft-data`` ``pc/1.21.4/blocks.json``.
+Block ids come from bundled ``resources/1.21.4/blocks.json``.
 
 Height uses **smooth interpolated value noise** (bilinear + smootherstep on a lattice hash),
 stacked in octaves — continuous across chunk/XZ boundaries. Biome fields sample the same style
@@ -20,20 +20,13 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import FrozenSet
 
+from .mc_resources import mc_data_dir
+
 _BLOCKS_JSON_CACHE: dict[str, int] | None = None
 
 
 def _blocks_json_path() -> Path:
-    return (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "blocks.json"
-    )
+    return mc_data_dir() / "blocks.json"
 
 
 def _load_block_defaults() -> dict[str, int]:

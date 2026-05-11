@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .block_placement import (
@@ -11,9 +10,9 @@ from .block_placement import (
     load_block_types,
     state_data_from_props,
 )
+from .mc_resources import mc_data_dir
 from .world import FlatWorld
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _CONN_STR: tuple[str, str, str] = ("up", "side", "none")
 
 # Horizontal facing → unit step (repeater/comparator/torch output).
@@ -61,8 +60,7 @@ def _load_block_bounds() -> None:
     global _WIRE_MIN, _WIRE_MAX, _REDSTONE_BLOCK_STATE
     if _WIRE_MIN is not None:
         return
-    root = Path(__file__).resolve().parent.parent.parent / "node_modules"
-    path = root / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.4" / "blocks.json"
+    path = mc_data_dir() / "blocks.json"
     _WIRE_MIN, _WIRE_MAX = 3033, 4328
     _REDSTONE_BLOCK_STATE = 10022
     if not path.is_file():
@@ -96,7 +94,7 @@ def _palette_ranges() -> list[tuple[int, int, BlockTypeMeta]]:
     """Sorted non-overlapping (min,max,meta) rows from minecraft-data blocks."""
     global _PALETTE_RANGES
     if _PALETTE_RANGES is None:
-        reg = load_block_types(_REPO_ROOT)
+        reg = load_block_types()
         seen: set[int] = set()
         rows: list[tuple[int, int, BlockTypeMeta]] = []
         for m in reg.values():
@@ -225,7 +223,7 @@ def wire_state_to_index(state_id: int) -> int:
 
 
 def _wire_meta():
-    reg = load_block_types(_REPO_ROOT)
+    reg = load_block_types()
     return reg.get("redstone_wire")
 
 

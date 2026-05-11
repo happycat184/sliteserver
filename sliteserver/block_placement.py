@@ -1,4 +1,4 @@
-"""Resolve placed block state ids using minecraft-data (1.21.4) + Prismarine-style property encoding."""
+"""Resolve placed block state ids using bundled ``resources/1.21.4/blocks.json`` + Prismarine-style property encoding."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .mc_resources import mc_data_dir
+
 # ---------------------------------------------------------------------------
 # Registry (blocks.json)
 # ---------------------------------------------------------------------------
-
-_MC_VERSION = "1.21.4"
 
 
 @dataclass(frozen=True)
@@ -35,26 +35,16 @@ _ITEM_TO_BLOCK: dict[str, str] = {
 }
 
 
-def _blocks_json_path(repo_root: Path | None = None) -> Path:
-    base = repo_root or Path(__file__).resolve().parents[2]
-    return (
-        base
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / _MC_VERSION
-        / "blocks.json"
-    )
+def _blocks_json_path(mc_data_root: Path | None = None) -> Path:
+    return (mc_data_root if mc_data_root is not None else mc_data_dir()) / "blocks.json"
 
 
-def load_block_types(repo_root: Path | None = None) -> dict[str, BlockTypeMeta]:
+def load_block_types(mc_data_root: Path | None = None) -> dict[str, BlockTypeMeta]:
     global _BLOCK_TYPES
     if _BLOCK_TYPES is not None:
         return _BLOCK_TYPES
     out: dict[str, BlockTypeMeta] = {}
-    path = _blocks_json_path(repo_root)
+    path = _blocks_json_path(mc_data_root)
     if path.is_file():
         try:
             for b in json.loads(path.read_text(encoding="utf-8")):
@@ -310,7 +300,7 @@ def resolve_placement_state_id(
     direction_idx: int,
     ref_pos: tuple[int, int, int],
     new_pos: tuple[int, int, int],
-    repo_root: Path | None = None,
+    mc_data_root: Path | None = None,
 ) -> int | None:
     """
     Map creative hotbar item name to global palette state id with orientation.
@@ -319,7 +309,7 @@ def resolve_placement_state_id(
     Returns ``None`` when there is no item or the item cannot be mapped to a block
     (caller must not place — avoids treating ``None`` as grass).
     """
-    load_block_types(repo_root)
+    load_block_types(mc_data_root)
     if not item_registry_name:
         return None
 

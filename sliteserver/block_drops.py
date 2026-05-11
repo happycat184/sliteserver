@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+
+from .mc_resources import mc_data_dir
 
 _ranges: list[tuple[int, int, list[int]]] | None = None
 
@@ -13,16 +14,7 @@ def _ensure_loaded() -> None:
     if _ranges is not None:
         return
     _ranges = []
-    path = (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "blocks.json"
-    )
+    path = mc_data_dir() / "blocks.json"
     if not path.is_file():
         return
     try:

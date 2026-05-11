@@ -10,6 +10,7 @@ from .protocol.packet_ids import (
     PLAY_CB_RECIPE_BOOK_ADD,
     PLAY_CB_RECIPE_BOOK_SETTINGS,
 )
+from .mc_resources import mc_data_dir
 from .recipe_wire import (
     build_declare_recipes_empty,
     build_recipe_book_add_packet,
@@ -23,16 +24,7 @@ _BATCH = 56
 
 
 def _recipes_path() -> Path:
-    return (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "recipes.json"
-    )
+    return mc_data_dir() / "recipes.json"
 
 
 def _normalize_shaped(in_shape: list) -> tuple[int, int, list[int | None]]:

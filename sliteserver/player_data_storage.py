@@ -1,7 +1,7 @@
 """Persist per-player state under ``world/playerdata/<UUID>.dat`` (gzip + NBT).
 
-Mirrors Java Edition layout partially (``Pos``, ``Rotation``, ``Health``, hunger, XP,
-``Inventory`` hotbar slots). Extra SLite fields use a ``Lite`` prefix for forward compatibility.
+Uses vanilla-shaped tags: ``Pos``, ``Rotation``, ``Health``, hunger, XP, ``Inventory`` (slots 0–35),
+``ArmorItems`` (boots→helmet), ``HandItems`` (main hand, offhand). ``LiteAbilityFlags`` for abilities.
 """
 
 from __future__ import annotations
@@ -16,21 +16,18 @@ from typing import Any
 
 from nbtlib import Byte, Compound, Double, File, Float, Int, List, String
 
-log = logging.getLogger("sliteserver.playerdata")
+from .mc_resources import mc_data_dir
 
-_ITEMS_JSON_REL = (
-    Path(__file__).resolve().parent.parent.parent
-    / "node_modules"
-    / "minecraft-data"
-    / "minecraft-data"
-    / "data"
-    / "pc"
-    / "1.21.4"
-    / "items.json"
-)
+log = logging.getLogger("sliteserver.playerdata")
 
 _item_id_to_name: dict[int, str] | None = None
 _item_name_to_id: dict[str, int] | None = None
+
+# Legacy Inventory slot ids when armor lived in ``Inventory`` (still seen in old worlds).
+_LEGACY_ARMOR_BOOTS = 100
+_LEGACY_ARMOR_LEGGINGS = 101
+_LEGACY_ARMOR_CHEST = 102
+_LEGACY_ARMOR_HELMET = 103
 
 
 def _load_item_maps() -> tuple[dict[int, str], dict[str, int]]:
@@ -39,7 +36,7 @@ def _load_item_maps() -> tuple[dict[int, str], dict[str, int]]:
         return _item_id_to_name, _item_name_to_id
     id_to: dict[int, str] = {}
     name_to: dict[str, int] = {}
-    path = _ITEMS_JSON_REL
+    path = mc_data_dir() / "items.json"
     if path.is_file():
         try:
             for it in json.loads(path.read_text(encoding="utf-8")):
@@ -69,6 +66,43 @@ def item_id_for_registry_name(name: str) -> int | None:
         return name_to.get("minecraft:" + key)
     short = key.split(":", 1)[-1]
     return name_to.get(short)
+
+
+def _norm_registry_item_name(nm: str) -> str:
+    n = nm.strip()
+    if not n:
+        return ""
+    if ":" not in n:
+        return "minecraft:" + n
+    return n
+
+
+def _item_compound(slot: int, item_id: int, count: int) -> Compound:
+    nm = item_registry_name(int(item_id))
+    if nm is None:
+        nm = f"unknown_item_{int(item_id)}"
+    nm = _norm_registry_item_name(nm)
+    return Compound(
+        {
+            "Slot": Byte(int(slot)),
+            "id": String(nm),
+            "Count": Byte(max(1, min(127, int(count)))),
+        }
+    )
+
+
+def _parse_item_stack(tag: Compound) -> tuple[int | None, int]:
+    raw_id = tag.get("id")
+    item_name = str(raw_id) if raw_id is not None else ""
+    cnt_raw = tag.get("Count", tag.get("count"))
+    try:
+        cnt = int(cnt_raw)
+    except (TypeError, ValueError):
+        cnt = 0
+    iid = item_id_for_registry_name(item_name)
+    if iid is None or cnt <= 0:
+        return None, 0
+    return iid, min(cnt, 127)
 
 
 def player_dat_path(world_dir: Path, uid: uuid.UUID) -> Path:
@@ -155,9 +189,23 @@ def load_player_dat(world_dir: Path, uid: uuid.UUID) -> dict[str, Any] | None:
             except (TypeError, ValueError):
                 pass
 
+        hid = [None] * 9
+        hc = [0] * 9
+        sid = [None] * 27
+        sc = [0] * 27
+        aid = [None] * 4
+        ac = [0] * 4
+
+        arm = root.get("ArmorItems")
+        if isinstance(arm, List) and len(arm) >= 4:
+            for i in range(4):
+                el = arm[i]
+                if isinstance(el, Compound) and el:
+                    ii, cc = _parse_item_stack(el)
+                    aid[i] = ii
+                    ac[i] = cc if ii is not None else 0
+
         inv = root.get("Inventory")
-        ids: list[int | None] = [None] * 9
-        cnts = [0] * 9
         if isinstance(inv, List):
             for tag in inv:
                 if not isinstance(tag, Compound):
@@ -166,25 +214,55 @@ def load_player_dat(world_dir: Path, uid: uuid.UUID) -> dict[str, Any] | None:
                     slot = int(tag.get("Slot", -1))
                 except (TypeError, ValueError):
                     continue
-                if not (0 <= slot <= 8):
+                ii, cc = _parse_item_stack(tag)
+                if 0 <= slot <= 8:
+                    hid[slot] = ii
+                    hc[slot] = cc if ii is not None else 0
+                elif 9 <= slot <= 35:
+                    idx = slot - 9
+                    if idx < 27:
+                        sid[idx] = ii
+                        sc[idx] = cc if ii is not None else 0
+
+        if isinstance(inv, List):
+            legacy_map = (
+                (_LEGACY_ARMOR_BOOTS, 0),
+                (_LEGACY_ARMOR_LEGGINGS, 1),
+                (_LEGACY_ARMOR_CHEST, 2),
+                (_LEGACY_ARMOR_HELMET, 3),
+            )
+            for tag in inv:
+                if not isinstance(tag, Compound):
                     continue
-                raw_id = tag.get("id")
-                item_name = str(raw_id) if raw_id is not None else ""
-                cnt_raw = tag.get("Count", tag.get("count"))
                 try:
-                    cnt = int(cnt_raw)
+                    slot = int(tag.get("Slot", -1))
                 except (TypeError, ValueError):
-                    cnt = 0
-                iid = item_id_for_registry_name(item_name)
-                if iid is None or cnt <= 0:
-                    ids[slot] = None
-                    cnts[slot] = 0
-                else:
-                    ids[slot] = iid
-                    cnts[slot] = min(cnt, 127)
-        if any(i is not None for i in ids):
-            out["hotbar_item_id"] = ids
-            out["hotbar_item_count"] = cnts
+                    continue
+                for legacy_slot, aidx in legacy_map:
+                    if slot != legacy_slot:
+                        continue
+                    if aid[aidx] is not None:
+                        continue
+                    ii, cc = _parse_item_stack(tag)
+                    aid[aidx] = ii
+                    ac[aidx] = cc if ii is not None else 0
+
+        hands = root.get("HandItems")
+        oid: int | None = None
+        oc = 0
+        if isinstance(hands, List) and len(hands) >= 2:
+            off = hands[1]
+            if isinstance(off, Compound) and off:
+                oid, oc = _parse_item_stack(off)
+
+        out["hotbar_item_id"] = hid
+        out["hotbar_item_count"] = hc
+        out["storage_item_id"] = sid
+        out["storage_item_count"] = sc
+        out["armor_item_id"] = aid
+        out["armor_item_count"] = ac
+        out["offhand_item_id"] = oid
+        out["offhand_item_count"] = oc if oid is not None else 0
 
         return out if out else None
     except Exception as exc:
@@ -203,27 +281,58 @@ def save_player_dat(world_dir: Path, player_state: dict[str, Any]) -> None:
         except ValueError:
             return
 
-    items: list[Compound] = []
     hid = player_state.get("hotbar_item_id") or [None] * 9
     hcnt = player_state.get("hotbar_item_count") or [0] * 9
+    sid = player_state.get("storage_item_id") or [None] * 27
+    scnt = player_state.get("storage_item_count") or [0] * 27
+    aid = player_state.get("armor_item_id") or [None] * 4
+    acnt = player_state.get("armor_item_count") or [0] * 4
+
+    items: list[Compound] = []
     for i in range(9):
         iid = hid[i] if i < len(hid) else None
         cnt = int(hcnt[i]) if i < len(hcnt) else 0
         if iid is None or cnt <= 0:
             continue
-        nm = item_registry_name(int(iid))
-        if nm is None:
-            nm = f"unknown_item_{int(iid)}"
-        if ":" not in nm:
-            nm = "minecraft:" + nm
-        items.append(
-            Compound(
-                {
-                    "Slot": Byte(i),
-                    "id": String(nm),
-                    "Count": Byte(max(1, min(127, cnt))),
-                }
+        items.append(_item_compound(i, int(iid), cnt))
+    for i in range(27):
+        iid = sid[i] if i < len(sid) else None
+        cnt = int(scnt[i]) if i < len(scnt) else 0
+        if iid is None or cnt <= 0:
+            continue
+        items.append(_item_compound(9 + i, int(iid), cnt))
+
+    armor_nbt: list[Compound] = []
+    for i in range(4):
+        iid = aid[i] if i < len(aid) else None
+        cnt = int(acnt[i]) if i < len(acnt) else 0
+        if iid is None or cnt <= 0:
+            armor_nbt.append(Compound({}))
+        else:
+            nm = item_registry_name(int(iid))
+            if nm is None:
+                nm = f"unknown_item_{int(iid)}"
+            nm = _norm_registry_item_name(nm)
+            armor_nbt.append(
+                Compound(
+                    {
+                        "id": String(nm),
+                        "Count": Byte(max(1, min(127, cnt))),
+                    }
+                )
             )
+
+    oh_id = player_state.get("offhand_item_id")
+    oh_c = int(player_state.get("offhand_item_count", 0))
+    if oh_id is None or oh_c <= 0:
+        off_comp = Compound({})
+    else:
+        nm = item_registry_name(int(oh_id))
+        if nm is None:
+            nm = f"unknown_item_{int(oh_id)}"
+        nm = _norm_registry_item_name(nm)
+        off_comp = Compound(
+            {"id": String(nm), "Count": Byte(max(1, min(127, oh_c)))}
         )
 
     gm = str(player_state.get("gamemode", "survival")).lower()
@@ -231,7 +340,7 @@ def save_player_dat(world_dir: Path, player_state: dict[str, Any]) -> None:
 
     root = Compound(
         {
-            "SLiteDataVersion": Int(1),
+            "SLiteDataVersion": Int(2),
             "Pos": List[Double](
                 [
                     Double(float(player_state.get("x", 0.0))),
@@ -256,9 +365,9 @@ def save_player_dat(world_dir: Path, player_state: dict[str, Any]) -> None:
             "SelectedItemSlot": Int(int(player_state.get("selected_hotbar", 0)) % 9),
             "playerGameType": Int(player_game_type),
             "Inventory": List[Compound](items),
+            "ArmorItems": List[Compound](armor_nbt),
+            "HandItems": List[Compound]([Compound({}), off_comp]),
             "LiteAbilityFlags": Int(int(player_state.get("ability_flags", 0))),
-            # Vanilla-shaped empty armor slots (boots → helmet).
-            "ArmorItems": List[Compound]([Compound({}) for _ in range(4)]),
         }
     )
 

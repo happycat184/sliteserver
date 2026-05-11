@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .inventory_slots import item_max_stack
+from .mc_resources import mc_data_dir
 from .protocol.packet_ids import PLAY_CB_GAME_EVENT
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ _COMMAND_META: dict[str, tuple[str, str]] = {
     "give": ("/give <item> [<count>]", "Puts an item in your selected hotbar slot (network id / name)."),
     "time": ("/time set <value>", "Sets world time (day/night/noon/midnight or 0–24000 ticks)."),
     "seed": ("/seed", "Shows the level seed string."),
-    "clear": ("/clear", "Clears hotbar slots (creative inventory mirror)."),
+    "clear": ("/clear", "Clears hotbar, storage, armor, and offhand."),
     "kill": ("/kill", "Kills you (sets health to 0)."),
     "weather": ("/weather <clear|rain|thunder>", "Advises the client (world weather not fully simulated)."),
     "gamerule": ("/gamerule <name> [<value>]", "Stub — reports unsupported for most rules."),
@@ -77,16 +77,7 @@ def _items_name_to_id() -> dict[str, int]:
     if _ITEM_NAME_TO_ID is not None:
         return _ITEM_NAME_TO_ID
     out: dict[str, int] = {}
-    path = (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "items.json"
-    )
+    path = mc_data_dir() / "items.json"
     if path.is_file():
         try:
             for it in json.loads(path.read_text(encoding="utf-8")):
@@ -226,7 +217,7 @@ def handle_gamemode(
     player_state["ability_flags"] = ABILITY_CREATIVE if gm == "creative" else 0
     server._send_player_abilities(codec, player_state)
     server._send_health_and_experience(codec, player_state)
-    server._sync_player_hotbar(codec, player_state)
+    server._sync_player_inventory_full(codec, player_state)
     body = struct.pack(">Bf", 3, float(_GAMEMODE_BYTE[gm]))
     codec.send_packet(PLAY_CB_GAME_EVENT, body)
     pretty = gm.title()
@@ -350,7 +341,7 @@ def handle_give(
     sel = int(player_state["selected_hotbar"]) % 9
     player_state["hotbar_item_id"][sel] = iid
     player_state["hotbar_item_count"][sel] = count
-    server._sync_player_hotbar(codec, player_state)
+    server._send_hotbar_set_slot(codec, player_state, sel)
     disp = name if name else str(iid)
     server._send_system_chat(codec, f"Gave {count} [{disp}] to {player_name}")
 
@@ -410,8 +401,16 @@ def handle_clear(
     for i in range(9):
         player_state["hotbar_item_id"][i] = None
         player_state["hotbar_item_count"][i] = 0
-    server._sync_player_hotbar(codec, player_state)
-    server._send_system_chat(codec, "Cleared hotbar.")
+    for i in range(27):
+        player_state["storage_item_id"][i] = None
+        player_state["storage_item_count"][i] = 0
+    for i in range(4):
+        player_state["armor_item_id"][i] = None
+        player_state["armor_item_count"][i] = 0
+    player_state["offhand_item_id"] = None
+    player_state["offhand_item_count"] = 0
+    server._sync_player_inventory_full(codec, player_state)
+    server._send_system_chat(codec, "Cleared inventory.")
 
 
 def handle_kill(

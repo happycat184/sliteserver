@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+
+from .mc_resources import mc_data_dir
 
 _NAME_TO_ITEM_ID: dict[str, int] | None = None
 
@@ -27,16 +28,7 @@ def _load_item_ids() -> dict[str, int]:
     if _NAME_TO_ITEM_ID is not None:
         return _NAME_TO_ITEM_ID
     out: dict[str, int] = {}
-    path = (
-        Path(__file__).resolve().parent.parent.parent
-        / "node_modules"
-        / "minecraft-data"
-        / "minecraft-data"
-        / "data"
-        / "pc"
-        / "1.21.4"
-        / "items.json"
-    )
+    path = mc_data_dir() / "items.json"
     if path.is_file():
         try:
             for it in json.loads(path.read_text(encoding="utf-8")):
