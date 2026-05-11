@@ -31,6 +31,13 @@ class FlatWorld:
         # Block-entity / component NBT merged via /blocknbt (orthogonal to palette state id).
         self._block_entity_nbt: Dict[Tuple[int, int, int], Compound] = {}
 
+    def export_block_overrides(self) -> Dict[Tuple[int, int, int], int]:
+        return dict(self._block_overrides)
+
+    def import_block_overrides(self, overrides: Dict[Tuple[int, int, int], int]) -> None:
+        self._block_overrides.clear()
+        self._block_overrides.update(overrides)
+
     def height_at(self, _x: float, _z: float) -> int:
         x = int(math.floor(_x))
         z = int(math.floor(_z))

@@ -18,6 +18,7 @@ import itertools
 import logging
 import multiprocessing
 import queue
+import signal
 import socket
 import threading
 import time
@@ -43,6 +44,14 @@ WORLD_RESULT_QUEUE_MAX = 12
 WORLD_JOB_BUDGET_PER_WAKE = 8
 
 
+def _ignore_sigint_in_worker() -> None:
+    """Console Ctrl+C should stop the parent only; children exit via ``stop`` event (avoids stuck/tracebacks)."""
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+
+
 def _emit_latest_tick(q: multiprocessing.Queue, tick_id: int) -> None:
     """Replace queue contents with a single tick id — no piled tick messages."""
     try:
@@ -64,6 +73,7 @@ def _world_process_main(
     stop: multiprocessing.Event,
 ) -> None:
     """World slice: latest-only global tick + pristine chunk encodes (see ``pristine_chunk``)."""
+    _ignore_sigint_in_worker()
     from sliteserver.biome_constants import BIOME_NAME_TO_ID
     from sliteserver.pristine_chunk import materialize_chunk_column
     from sliteserver.world import FlatWorld
@@ -96,6 +106,8 @@ def _world_process_main(
             tick_id = tick_q.get(timeout=0.12)
         except queue.Empty:
             continue
+        except KeyboardInterrupt:
+            break
         while True:
             try:
                 tick_id = tick_q.get_nowait()
@@ -114,12 +126,15 @@ def _entity_process_main(
     stop: multiprocessing.Event,
 ) -> None:
     """Entity slice: cadence + counters for future mob AI / spawn / collision offload."""
+    _ignore_sigint_in_worker()
     shared["entity_worker_pid"] = multiprocessing.current_process().pid
     while not stop.is_set():
         try:
             tick_id = tick_q.get(timeout=0.25)
         except queue.Empty:
             continue
+        except KeyboardInterrupt:
+            break
         while True:
             try:
                 tick_id = tick_q.get_nowait()
@@ -143,6 +158,7 @@ def _network_process_main(
     stop: multiprocessing.Event,
 ) -> None:
     """Owns the listening socket; forwards raw TCP bytes to the scheduler process."""
+    _ignore_sigint_in_worker()
     shared["network_worker_pid"] = multiprocessing.current_process().pid
     clients: dict[int, socket.socket] = {}
     next_cid = 1

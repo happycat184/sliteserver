@@ -40,8 +40,11 @@ from .redstone import build_wire_state_for_cell
 from .entity_registry import entity_type_registry_entries
 from .player_data_storage import load_player_dat, save_player_dat
 from .world_storage import (
+    block_overrides_path,
     invalidate_chunk_column_files,
+    load_block_overrides,
     load_chunk_column_from_disk,
+    save_block_overrides,
     save_chunk_column,
 )
 from .declare_commands import build_declare_commands
@@ -446,6 +449,7 @@ class SLiteServer:
         self._server_socket: socket.socket | None = None
         self._online_players = 0
         self._stop_event = threading.Event()
+        self._shutdown_complete = False
         self._world = FlatWorld()
         self._world_lock = threading.RLock()
         self._world_min_y = -64
@@ -458,6 +462,8 @@ class SLiteServer:
         # Spawn-area columns preloaded at startup (disk or generated); kept out of LRU eviction.
         # Other columns persist under world_dir/chunks and load via disk on cache miss.
         self._spawn_chunk_persistent: dict[tuple[int, int], tuple[bytes, tuple[int, ...]]] = {}
+        # Chunk columns needing ``chunks/*.bin`` rewrite (failed incremental save or not yet flushed).
+        self._dirty_chunk_columns: set[tuple[int, int]] = set()
         self._chunk_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=_CHUNK_WORKER_THREADS,
             thread_name_prefix="sliteserver-chunk",
@@ -474,6 +480,9 @@ class SLiteServer:
         self._mp_runtime: MPRuntime | None = None
         self._play_sessions = 0
         self._play_sessions_lock = threading.Lock()
+        # Play-phase ``player_state`` dicts (for SIGINT shutdown flush before sockets tear down).
+        self._active_play_states: list[dict] = []
+        self._active_play_lock = threading.Lock()
 
     @classmethod
     def from_default_config(cls) -> "SLiteServer":
@@ -523,7 +532,21 @@ class SLiteServer:
             self._client_executor.submit(self._handle_client, conn, addr)
 
     def shutdown(self) -> None:
+        """Idempotent: safe from SIGINT handler and ``run.py`` ``finally`` (duplicate calls no-op)."""
+        if self._shutdown_complete:
+            return
+
+        # Immediate feedback — disk flush used to run first and could block minutes with no output (Ctrl+C looked stuck).
+        print("Stopping SLiteServer...", flush=True)
+        logging.getLogger("sliteserver").info("Stopping server...")
+        try:
+            for h in logging.root.handlers:
+                h.flush()
+        except Exception:
+            pass
+
         self._stop_event.set()
+
         fc = getattr(self, "_four_cluster", None)
         if fc is not None:
             try:
@@ -531,25 +554,73 @@ class SLiteServer:
             except Exception:
                 pass
             setattr(self, "_four_cluster", None)
+
+        sock = self._server_socket
+        if sock is not None:
+            self._server_socket = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+
         if self._mp_runtime is not None:
             try:
                 self._mp_runtime.stop()
             except Exception:
                 pass
             self._mp_runtime = None
-        if self._server_socket is not None:
+
+        try:
             try:
-                self._server_socket.close()
-            except OSError:
+                self._flush_world_buffers_on_shutdown()
+            except Exception:
+                logging.getLogger("sliteserver.shutdown").exception("Shutdown world/player flush failed")
+            try:
+                self._client_executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
                 pass
-        try:
-            self._client_executor.shutdown(wait=True, cancel_futures=False)
-        except Exception:
-            pass
-        try:
-            self._chunk_executor.shutdown(wait=True, cancel_futures=False)
-        except Exception:
-            pass
+            try:
+                self._chunk_executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
+        finally:
+            self._shutdown_complete = True
+
+    def _flush_world_buffers_on_shutdown(self) -> None:
+        """Write overrides + players; chunk ``*.bin`` only for columns still dirty (not fully persisted live)."""
+        log = logging.getLogger("sliteserver.shutdown")
+        wd = self._world_directory()
+        with self._active_play_lock:
+            players = list(self._active_play_states)
+        for ps in players:
+            if self.config.persist_player_data:
+                try:
+                    save_player_dat(wd, ps)
+                except Exception as exc:
+                    log.warning("Shutdown: player dat save failed: %s", exc)
+        n_chunks = 0
+        with self._world_lock:
+            ov = self._world.export_block_overrides()
+            try:
+                save_block_overrides(wd, ov, fsync=True)
+            except OSError as exc:
+                log.warning("Shutdown: block overrides save failed: %s", exc)
+            if self.config.persist_generated_chunks:
+                pending = sorted(self._dirty_chunk_columns)
+                for cx, cz in pending:
+                    try:
+                        raw, ws = self._materialize_chunk_column_unlocked(cx, cz)
+                        save_chunk_column(wd, cx, cz, raw, tuple(ws), fsync=True)
+                        self._dirty_chunk_columns.discard((cx, cz))
+                        n_chunks += 1
+                    except Exception as exc:
+                        log.warning("Shutdown: chunk (%d,%d) save failed: %s", cx, cz, exc)
+        log.info(
+            "Shutdown flush: block overrides=%d entries, dirty chunk columns written=%d, online snapshots=%d",
+            len(ov),
+            n_chunks,
+            len(players),
+        )
 
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
         conn.settimeout(15)
@@ -904,7 +975,7 @@ class SLiteServer:
                         elif packet_id == PLAY_SB_BLOCK_PLACE:
                             self._handle_block_place(codec, payload, player_state)
                         elif packet_id == PLAY_SB_CLOSE_WINDOW:
-                            self._handle_close_window(payload, player_state)
+                            self._handle_close_window(codec, payload, player_state)
                         elif packet_id == PLAY_SB_WINDOW_CLICK:
                             self._handle_window_click(codec, payload, player_state)
                         else:
@@ -1034,6 +1105,7 @@ class SLiteServer:
             "loaded_chunks": set(),
             "next_window_id": 1,
             "inventory_state_id": 1,
+            "inv_last_sent_container_state_id": None,
             "open_window_id": None,
             "open_window_slots": None,
             "open_chest_pos": None,
@@ -1148,6 +1220,8 @@ class SLiteServer:
         fast_thread.start()
         recv_thread.start()
         try:
+            with self._active_play_lock:
+                self._active_play_states.append(player_state)
             with self._play_sessions_lock:
                 self._play_sessions += 1
                 self._online_players = self._play_sessions
@@ -1171,6 +1245,11 @@ class SLiteServer:
             logging.info("Entered play for %s (view_distance=%s)", player_name, vd)
             self._play_game_loop(play_codec, player_name, player_state, inbound_priority, stop_recv)
         finally:
+            with self._active_play_lock:
+                try:
+                    self._active_play_states.remove(player_state)
+                except ValueError:
+                    pass
             with self._play_sessions_lock:
                 self._play_sessions -= 1
                 self._online_players = self._play_sessions
@@ -1348,6 +1427,7 @@ class SLiteServer:
             + slot_b
         )
         codec.send_packet(PLAY_CB_SET_SLOT, bytes(body))
+        self._record_container_state_sent(player_state, st)
 
     def _sync_player_inventory_full(self, codec: PacketCodec, player_state: dict) -> None:
         """Single WINDOW_ITEMS for survival inventory (crafting + armor + main + hotbar + offhand)."""
@@ -1365,6 +1445,7 @@ class SLiteServer:
                 body += encode_slot_bytes(int(hid), cnt)
         body += self._encode_carried_slot(player_state)
         codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+        self._record_container_state_sent(player_state, st)
 
     def _send_declare_commands(self, codec: PacketCodec) -> None:
         if not self.config.enable_commands:
@@ -1406,6 +1487,7 @@ class SLiteServer:
         s_ids = player_state["storage_item_id"]
         s_cnts = player_state["storage_item_count"]
         new_list: list[dict] = []
+        inv_dirty = False
         for ent in player_state.get("_world_entities") or []:
             if ent.get("kind") != "item":
                 new_list.append(ent)
@@ -1432,20 +1514,7 @@ class SLiteServer:
                 + PacketCodec.write_varint(picked)
             )
             codec.send_packet(PLAY_CB_COLLECT, cb)
-            seen: set[int] = set()
-            for si, _ in updates:
-                if si in seen:
-                    continue
-                seen.add(si)
-                self._send_hotbar_set_slot(codec, player_state, si)
-            seen_st: set[int] = set()
-            for si, _ in updates_st:
-                if si in seen_st:
-                    continue
-                seen_st.add(si)
-                self._send_player_protocol_slot(
-                    codec, player_state, PLAYER_INV_STORAGE_FIRST + si
-                )
+            inv_dirty = True
             if leftover > 0:
                 ent["count"] = leftover
                 meta = self._encode_item_entity_metadata(item_id, leftover)
@@ -1455,6 +1524,12 @@ class SLiteServer:
                 dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(int(ent["eid"]))
                 codec.send_packet(PLAY_CB_ENTITY_DESTROY, dbuf)
         player_state["_world_entities"] = new_list
+        # One WINDOW_ITEMS avoids stacking many SET_SLOT revisions (client click stateId lag vs. pickup).
+        if inv_dirty and player_state.get("open_window_id") is None:
+            self._sync_player_inventory_full(codec, player_state)
+        elif inv_dirty:
+            ow = int(player_state["open_window_id"])
+            self._send_chest_9x3_combined_window_items(codec, player_state, ow)
 
     def _spawn_tracked_mob(
         self,
@@ -1923,6 +1998,32 @@ class SLiteServer:
     def _send_acknowledge_digging(self, codec: PacketCodec, sequence_id: int) -> None:
         codec.send_packet(PLAY_CB_ACKNOWLEDGE_PLAYER_DIGGING, PacketCodec.write_varint(sequence_id))
 
+    def _flush_chunk_columns_after_edit(self, wd: Path, chunk_keys: set[tuple[int, int]]) -> None:
+        """Persist overrides first (authoritative), then touched chunk binaries — tracks dirty set for shutdown."""
+        log_w = logging.getLogger("sliteserver.world")
+        try:
+            save_block_overrides(wd, self._world.export_block_overrides(), fsync=True)
+        except OSError as exc:
+            log_w.warning("Could not persist block overrides: %s", exc)
+        for cx, cz in chunk_keys:
+            key = (cx, cz)
+            self._chunk_column_cache.pop(key, None)
+            self._spawn_chunk_persistent.pop(key, None)
+            if self.config.persist_generated_chunks:
+                self._dirty_chunk_columns.add(key)
+                try:
+                    raw, ws = self._materialize_chunk_column_unlocked(cx, cz)
+                    save_chunk_column(wd, cx, cz, raw, tuple(ws), fsync=True)
+                    self._dirty_chunk_columns.discard(key)
+                except Exception as exc:
+                    log_w.warning("Could not persist chunk column (%d,%d): %s", cx, cz, exc)
+            else:
+                invalidate_chunk_column_files(wd, cx, cz)
+
+    def _record_container_state_sent(self, player_state: dict, sent_state_id: int) -> None:
+        """Client echoes this ``stateId`` on the next ``Click Container`` (must match last outbound packet)."""
+        player_state["inv_last_sent_container_state_id"] = int(sent_state_id)
+
     def _send_block_change(self, codec: PacketCodec, x: int, y: int, z: int, block_state_id: int) -> None:
         body = self._encode_position(x, y, z) + PacketCodec.write_varint(block_state_id)
         codec.send_packet(PLAY_CB_BLOCK_CHANGE, body)
@@ -1955,11 +2056,9 @@ class SLiteServer:
                 )
             rs_chunks = self._after_block_change(codec, x, y, z)
             wd = self._world_directory()
-            for k in {(x // 16, z // 16)} | set(rs_chunks):
-                self._chunk_column_cache.pop(k, None)
-                self._spawn_chunk_persistent.pop(k, None)
-                invalidate_chunk_column_files(wd, k[0], k[1])
-            self._fluid_side_effects(codec, x, y, z, prev, new_state)
+            affected: set[tuple[int, int]] = {(x // 16, z // 16)} | set(rs_chunks)
+            affected |= self._fluid_side_effects(codec, x, y, z, prev, new_state)
+            self._flush_chunk_columns_after_edit(wd, affected)
             if reason == "dig" and prev != AIR_STATE and new_state == AIR_STATE:
                 drop_prev = prev
         if (
@@ -1977,18 +2076,16 @@ class SLiteServer:
         z: int,
         prev: int,
         new_state: int,
-    ) -> None:
+    ) -> set[tuple[int, int]]:
         if not self.config.fluid_flow:
-            return
+            return set()
+
+        touched: set[tuple[int, int]] = set()
 
         def apply(ix: int, iy: int, iz: int, sid: int) -> None:
             self._world.set_block_state(ix, iy, iz, sid)
             self._send_block_change(codec, ix, iy, iz, sid)
-            wd = self._world_directory()
-            ck = (ix // 16, iz // 16)
-            self._chunk_column_cache.pop(ck, None)
-            self._spawn_chunk_persistent.pop(ck, None)
-            invalidate_chunk_column_files(wd, ck[0], ck[1])
+            touched.add((ix // 16, iz // 16))
 
         if new_state == AIR_STATE:
             refill_neighbors_after_air(
@@ -2000,7 +2097,7 @@ class SLiteServer:
                 min_y=self._world_min_y,
                 max_y=self._world.max_y,
             )
-            return
+            return touched
         fk = fluid_kind(new_state)
         if fk:
             spread_from_cell(
@@ -2013,6 +2110,7 @@ class SLiteServer:
                 min_y=self._world_min_y,
                 max_y=self._world.max_y,
             )
+        return touched
 
     def _after_block_change(self, codec: PacketCodec, x: int, y: int, z: int) -> frozenset[tuple[int, int]]:
         log_rs = logging.getLogger("sliteserver.redstone")
@@ -2328,7 +2426,7 @@ class SLiteServer:
         window_id: int,
         slot_count: int,
     ) -> None:
-        st = player_state["inventory_state_id"]
+        st = int(player_state["inventory_state_id"])
         player_state["inventory_state_id"] = st + 1
         body = bytearray()
         body += PacketCodec.write_varint(window_id)
@@ -2338,6 +2436,7 @@ class SLiteServer:
             body += PacketCodec.write_varint(0)
         body += self._encode_carried_slot(player_state)
         codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+        self._record_container_state_sent(player_state, st)
 
     def _send_chest_9x3_combined_window_items(
         self, codec: PacketCodec, player_state: dict, window_id: int
@@ -2362,26 +2461,34 @@ class SLiteServer:
                 body += encode_slot_bytes(hid, cnt)
         body += self._encode_carried_slot(player_state)
         codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+        self._record_container_state_sent(player_state, st)
 
-    def _handle_close_window(self, payload: bytes, player_state: dict) -> None:
+    def _handle_close_window(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
         try:
             stream = io.BytesIO(payload)
             _wid = PacketCodec.read_varint(stream)
         except Exception:
             return
+        had_container = player_state.get("open_window_id") is not None
         player_state["open_window_id"] = None
         player_state["open_chest_pos"] = None
         player_state["open_window_slots"] = None
         player_state["inv_cursor_item_id"] = None
         player_state["inv_cursor_item_count"] = 0
+        # Chest/other menus use their own ``stateId``; closing must refresh player inventory revision.
+        if had_container:
+            self._sync_player_inventory_full(codec, player_state)
 
     def _handle_window_click(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
         try:
             window_id, state_id, slot, button, mode = parse_click_container_header(payload)
         except Exception:
             return
-        expect = int(player_state["inventory_state_id"])
-        if state_id != expect:
+        expected = player_state.get("inv_last_sent_container_state_id")
+        if expected is None:
+            self._sync_player_inventory_full(codec, player_state)
+            return
+        if state_id != expected:
             if player_state.get("open_window_id") is None:
                 self._sync_player_inventory_full(codec, player_state)
             else:
@@ -2677,6 +2784,15 @@ class SLiteServer:
         span = 2 * r + 1
         total_chunks = span * span
         last_pct = 0
+        bo = load_block_overrides(world_dir)
+        if bo:
+            self._world.import_block_overrides(bo)
+            logging.info(
+                "Loaded %d block overrides from %s",
+                len(bo),
+                block_overrides_path(world_dir),
+            )
+
         logging.info("Preparing spawn level: 0 %%")
         futures = [
             self._chunk_executor.submit(self._spawn_prepare_one, world_dir, cx, cz)

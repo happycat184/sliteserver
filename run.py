@@ -20,6 +20,8 @@ def main() -> None:
             run_four_process_server(server)
         else:
             server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
     finally:
         server.shutdown()
 

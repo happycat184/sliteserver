@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import pickle
 from pathlib import Path
 
 _CHUNK_FORMAT_VERSION = 1
+_BLOCK_OVERRIDES_VERSION = 1
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, fsync: bool = True) -> None:
+    """Write via temp + replace; fsync temp before replace so data survives unexpected shutdown."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        if fsync:
+            os.fsync(f.fileno())
+    tmp.replace(path)
 
 
 def chunk_column_exists_on_disk(world_dir: Path, chunk_x: int, chunk_z: int) -> bool:
@@ -58,6 +72,8 @@ def save_chunk_column(
     chunk_z: int,
     chunk_data: bytes,
     world_surface: tuple[int, ...],
+    *,
+    fsync: bool = True,
 ) -> None:
     """Write under ``world_dir/chunks/`` only (new canonical layout)."""
     world_dir.mkdir(parents=True, exist_ok=True)
@@ -68,9 +84,54 @@ def save_chunk_column(
         "data": chunk_data,
         "surface": world_surface,
     }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(pickle.dumps(payload, protocol=4))
-    tmp.replace(path)
+    _atomic_write_bytes(path, pickle.dumps(payload, protocol=4), fsync=fsync)
+
+
+def block_overrides_path(world_dir: Path) -> Path:
+    """Sparse placed/broken block deltas (authoritative with ``FlatWorld._block_overrides``)."""
+    return world_dir / "slite_block_overrides.pkl"
+
+
+def save_block_overrides(
+    world_dir: Path,
+    overrides: dict[tuple[int, int, int], int],
+    *,
+    fsync: bool = True,
+) -> None:
+    """Persist override map so restarts restore dig/place without relying on chunk pickles alone."""
+    world_dir.mkdir(parents=True, exist_ok=True)
+    path = block_overrides_path(world_dir)
+    payload = {
+        "v": _BLOCK_OVERRIDES_VERSION,
+        "pairs": [(tuple(k), int(v)) for k, v in overrides.items()],
+    }
+    _atomic_write_bytes(path, pickle.dumps(payload, protocol=4), fsync=fsync)
+
+
+def load_block_overrides(world_dir: Path) -> dict[tuple[int, int, int], int]:
+    path = block_overrides_path(world_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = pickle.loads(path.read_bytes())
+        if not isinstance(raw, dict) or raw.get("v") != _BLOCK_OVERRIDES_VERSION:
+            return {}
+        pairs = raw.get("pairs")
+        if not isinstance(pairs, list):
+            return {}
+        out: dict[tuple[int, int, int], int] = {}
+        for row in pairs:
+            if (
+                isinstance(row, (list, tuple))
+                and len(row) == 2
+                and isinstance(row[0], tuple)
+                and len(row[0]) == 3
+            ):
+                x, y, z = int(row[0][0]), int(row[0][1]), int(row[0][2])
+                out[(x, y, z)] = int(row[1])
+        return out
+    except (OSError, pickle.UnpicklingError, TypeError, ValueError, KeyError):
+        return {}
 
 
 def invalidate_chunk_column_files(world_dir: Path, chunk_x: int, chunk_z: int) -> None:
