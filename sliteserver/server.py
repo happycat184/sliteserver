@@ -1,0 +1,2872 @@
+from __future__ import annotations
+
+import concurrent.futures
+import itertools
+import io
+import hashlib
+import json
+import logging
+import random
+import re
+import math
+import queue
+import socket
+import struct
+import threading
+import time
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+from nbtlib import Byte, Compound, File, Float, Int, LongArray, String
+
+from .block_entity_nbt_util import append_audit_jsonl, json_to_compound, nbt_tag_to_jsonable
+from .config import ServerConfig
+from .redstone import notify_block_neighbors, refresh_redstone_network
+from . import commands
+from .block_drops import drop_item_ids_for_block_state
+from .block_placement import (
+    meta_for_global_state,
+    resolve_placement_state_id,
+    toggle_open_interaction_updates,
+)
+from .menu_registry import (
+    MENU_GENERIC_9X3,
+    menu_spec_for_block_name,
+    persists_container_items,
+)
+from .fluids import fluid_kind, refill_neighbors_after_air, spread_from_cell
+from .redstone import build_wire_state_for_cell
+from .entity_registry import entity_type_registry_entries
+from .player_data_storage import load_player_dat, save_player_dat
+from .world_storage import (
+    invalidate_chunk_column_files,
+    load_chunk_column_from_disk,
+    save_chunk_column,
+)
+from .declare_commands import build_declare_commands
+from .recipe_sync import login_recipe_sync_packets
+from .inventory_slots import (
+    encode_slot_bytes,
+    hotbar_network_slot_index,
+    item_max_stack,
+    try_merge_into_hotbar,
+)
+from .mob_loot import drop_items_for_mob, mob_default_health
+from .protocol.codec import PacketCodec
+from .protocol.packet_ids import (
+    CONFIG_CB_FEATURE_FLAGS,
+    CONFIG_CB_FINISH,
+    CONFIG_CB_KNOWN_PACKS,
+    CONFIG_CB_PLUGIN_MESSAGE,
+    CONFIG_CB_REGISTRY_DATA,
+    CONFIG_CB_UPDATE_TAGS,
+    CONFIG_SB_KNOWN_PACKS,
+    CONFIG_SB_FINISH_ACK,
+    LOGIN_CB_LOGIN_SUCCESS,
+    LOGIN_SB_LOGIN_ACKNOWLEDGED,
+    LOGIN_SB_LOGIN_START,
+    PLAY_CB_CHUNK_BATCH_FINISHED,
+    PLAY_CB_CHUNK_BATCH_START,
+    PLAY_CB_ENTITY_METADATA,
+    PLAY_CB_EXPERIENCE,
+    PLAY_CB_HURT_ANIMATION,
+    PLAY_CB_REL_ENTITY_MOVE,
+    PLAY_CB_ENTITY_DESTROY,
+    PLAY_CB_DECLARE_COMMANDS,
+    PLAY_CB_COLLECT,
+    PLAY_CB_GAME_EVENT,
+    PLAY_CB_KEEP_ALIVE,
+    PLAY_CB_LOGIN,
+    PLAY_CB_MAP_CHUNK,
+    PLAY_CB_PING_RESPONSE,
+    PLAY_CB_PLAYER_ABILITIES,
+    PLAY_CB_SPAWN_ENTITY,
+    PLAY_CB_POSITION,
+    PLAY_CB_SPAWN_POSITION,
+    PLAY_CB_UPDATE_TIME,
+    PLAY_CB_UPDATE_HEALTH,
+    PLAY_CB_UPDATE_VIEW_DISTANCE,
+    PLAY_CB_UPDATE_VIEW_POSITION,
+    PLAY_SB_KEEP_ALIVE,
+    PLAY_SB_CHUNK_BATCH_RECEIVED,
+    PLAY_SB_BLOCK_DIG,
+    PLAY_SB_USE_ENTITY,
+    PLAY_SB_PING_REQUEST,
+    PLAY_SB_ABILITIES,
+    PLAY_SB_PLAYER_INPUT,
+    PLAY_SB_PLAYER_LOADED,
+    PLAY_SB_BLOCK_PLACE,
+    PLAY_SB_HELD_ITEM_SLOT,
+    PLAY_SB_SET_CREATIVE_SLOT,
+    PLAY_SB_CLOSE_WINDOW,
+    PLAY_CB_ACKNOWLEDGE_PLAYER_DIGGING,
+    PLAY_CB_BLOCK_CHANGE,
+    PLAY_CB_OPEN_WINDOW,
+    PLAY_CB_UNLOAD_CHUNK,
+    PLAY_CB_WINDOW_ITEMS,
+    PLAY_CB_SET_SLOT,
+    PLAY_SB_FLYING,
+    PLAY_SB_LOOK,
+    PLAY_SB_POSITION,
+    PLAY_SB_POSITION_LOOK,
+    PLAY_SB_CHAT_COMMAND,
+    PLAY_SB_CHAT_COMMAND_SIGNED,
+    PLAY_SB_CHAT_MESSAGE,
+    PLAY_SB_TELEPORT_CONFIRM,
+    PLAY_SB_TICK_END,
+    PLAY_SB_WINDOW_CLICK,
+    PLAY_CB_SYSTEM_CHAT,
+)
+from .biome_constants import (
+    BIOME_ID_MAX,
+    BIOME_ID_MIN,
+    BIOME_NAME_TO_ID,
+    CHUNK_BIOME_NAME,
+    FULL_BIOME_ENTRIES_1214,
+)
+from .multiprocess_runtime import MPRuntime
+from .pristine_chunk import materialize_chunk_column, pack_data_array
+from .world import (
+    AIR_STATE,
+    FlatWorld,
+    GRASS_BLOCK_STATE,
+)
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(name)s %(message)s",
+)
+
+_PLAY_SB_PACKET_NAMES = {
+    PLAY_SB_TELEPORT_CONFIRM: "teleport_confirm",
+    PLAY_SB_CHUNK_BATCH_RECEIVED: "chunk_batch_received",
+    PLAY_SB_TICK_END: "tick_end",
+    PLAY_SB_CHAT_COMMAND: "chat_command",
+    PLAY_SB_CHAT_COMMAND_SIGNED: "chat_command_signed",
+    PLAY_SB_CHAT_MESSAGE: "chat_message",
+    PLAY_SB_KEEP_ALIVE: "keep_alive",
+    PLAY_SB_POSITION: "position",
+    PLAY_SB_POSITION_LOOK: "position_look",
+    PLAY_SB_LOOK: "look",
+    PLAY_SB_FLYING: "flying",
+    PLAY_SB_WINDOW_CLICK: "window_click",
+    PLAY_SB_CLOSE_WINDOW: "close_window",
+    PLAY_SB_BLOCK_DIG: "block_dig",
+    PLAY_SB_USE_ENTITY: "use_entity",
+    PLAY_SB_PING_REQUEST: "ping_request",
+    PLAY_SB_ABILITIES: "abilities",
+    PLAY_SB_PLAYER_INPUT: "player_input",
+    PLAY_SB_PLAYER_LOADED: "player_loaded",
+    PLAY_SB_BLOCK_PLACE: "block_place",
+    PLAY_SB_HELD_ITEM_SLOT: "held_item_slot",
+    PLAY_SB_SET_CREATIVE_SLOT: "set_creative_slot",
+}
+
+# Not a real protocol id; recv thread enqueues this when the socket closes.
+_PLAY_RECV_CLOSED = -1
+
+
+def _coalesce_movement_packets(batch: list[tuple[int, bytes]]) -> list[tuple[int, bytes]]:
+    """Collapse consecutive movement SB packets to the last one (same semantics as vanilla prediction)."""
+    merged: list[tuple[int, bytes]] = []
+    for pid, pl in batch:
+        if pid == _PLAY_RECV_CLOSED:
+            merged.append((pid, pl))
+            break
+        if pid in _PLAY_MOVEMENT_IDS:
+            if merged and merged[-1][0] in _PLAY_MOVEMENT_IDS:
+                merged[-1] = (pid, pl)
+            else:
+                merged.append((pid, pl))
+        else:
+            merged.append((pid, pl))
+    return merged
+
+
+def _trim_movement_burst_run(
+    merged: list[tuple[int, bytes]],
+    *,
+    window_sec: float,
+    max_per_window: int,
+    keep_tail: int,
+    player_state: dict,
+    now_mono: float,
+) -> tuple[list[tuple[int, bytes]], bool]:
+    """When sliding-window movement count would exceed ``max_per_window``, keep only last ``keep_tail`` per consecutive run."""
+    ws = max(0.05, float(window_sec))
+    km = max(1, int(max_per_window))
+    kt = max(1, int(keep_tail))
+
+    start = float(player_state.setdefault("_mv_burst_win_start", now_mono))
+    cnt = int(player_state.get("_mv_burst_win_count", 0))
+    if now_mono - start >= ws:
+        start = now_mono
+        cnt = 0
+        player_state["_mv_burst_win_start"] = start
+
+    out: list[tuple[int, bytes]] = []
+    trimmed = False
+    i = 0
+    while i < len(merged):
+        pid, pl = merged[i]
+        if pid == _PLAY_RECV_CLOSED:
+            out.append((pid, pl))
+            break
+        if pid not in _PLAY_MOVEMENT_IDS:
+            out.append((pid, pl))
+            i += 1
+            continue
+        run_start = i
+        while i < len(merged) and merged[i][0] in _PLAY_MOVEMENT_IDS:
+            i += 1
+        run = merged[run_start:i]
+        ln = len(run)
+        if cnt + ln > km:
+            new_run = run[-kt:] if ln > kt else run
+            if len(new_run) < ln:
+                trimmed = True
+            cnt += len(new_run)
+            out.extend(new_run)
+        else:
+            cnt += ln
+            out.extend(run)
+
+    player_state["_mv_burst_win_count"] = cnt
+    return out, trimmed
+
+
+# Ability flags (clientbound/serverbound); matches wiki.vg Player Abilities.
+_AB_INVULNERABLE = 1 << 0
+_AB_FLYING = 1 << 1
+_AB_ALLOW_FLYING = 1 << 2
+_AB_INSTANT_BREAK = 1 << 3
+# Creative spawn: invulnerable + allow flying + instant mine; flying toggled by client via SB abilities.
+ABILITY_FLAGS_CREATIVE_DEFAULT = _AB_INVULNERABLE | _AB_ALLOW_FLYING | _AB_INSTANT_BREAK
+
+# Login / player list gamemode id (0..3) — must match client.
+_GAMEMODE_TO_BYTE = {"survival": 0, "creative": 1, "adventure": 2, "spectator": 3}
+
+# packet_player_input bitflags order (minecraft-data 1.21.4)
+_INPUT_FORWARD = 1 << 0
+_INPUT_BACKWARD = 1 << 1
+_INPUT_LEFT = 1 << 2
+_INPUT_RIGHT = 1 << 3
+_INPUT_JUMP = 1 << 4
+_INPUT_SHIFT = 1 << 5
+_INPUT_SPRINT = 1 << 6
+
+# Rough survival melee reach (blocks²); vanilla ``entityInteractionRange`` is ~3 for survival.
+_ENTITY_ATTACK_REACH_SQ = 4.75 * 4.75
+_MOB_MELEE_DAMAGE = 3.0
+
+_PLAY_CHAT_PACKET_IDS = frozenset(
+    {
+        PLAY_SB_CHAT_COMMAND,
+        PLAY_SB_CHAT_COMMAND_SIGNED,
+        PLAY_SB_CHAT_MESSAGE,
+    }
+)
+
+# Handled on a dedicated thread so ping/keep-alive are not queued behind chunk sync or physics.
+_PLAY_FAST_PATH_IDS = frozenset(
+    {
+        PLAY_SB_KEEP_ALIVE,
+        PLAY_SB_PING_REQUEST,
+        PLAY_SB_TICK_END,
+        PLAY_SB_CHUNK_BATCH_RECEIVED,
+    }
+)
+
+# Coalesced in the game loop: only the latest tick matters for state (client sends 20–100+ / s).
+_PLAY_MOVEMENT_IDS = frozenset(
+    {
+        PLAY_SB_POSITION,
+        PLAY_SB_POSITION_LOOK,
+        PLAY_SB_LOOK,
+        PLAY_SB_FLYING,
+    }
+)
+# Only these change (x, z) used for chunk column checks.
+_PLAY_CHUNKXZ_SYNC_IDS = frozenset(
+    {
+        PLAY_SB_POSITION,
+        PLAY_SB_POSITION_LOOK,
+    }
+)
+
+# Inbound game PriorityQueue ordering (lower int = processed first): movement > block dig/place > other.
+_PLAY_PRIORITY_MOVEMENT_IDS = _PLAY_MOVEMENT_IDS | frozenset(
+    {
+        PLAY_SB_PLAYER_INPUT,
+        PLAY_SB_ABILITIES,
+        PLAY_SB_TELEPORT_CONFIRM,
+        PLAY_SB_PLAYER_LOADED,
+    }
+)
+_PLAY_PRIORITY_BLOCK_IDS = frozenset(
+    {
+        PLAY_SB_BLOCK_DIG,
+        PLAY_SB_BLOCK_PLACE,
+        PLAY_SB_USE_ENTITY,
+    }
+)
+
+
+def _game_packet_priority(packet_id: int) -> int:
+    if packet_id in _PLAY_PRIORITY_MOVEMENT_IDS:
+        return 0
+    if packet_id in _PLAY_PRIORITY_BLOCK_IDS:
+        return 1
+    return 2
+
+
+# Pull up to this many game packets per loop turn so one slow handler does not block 1000 cheap ones.
+_MAX_GAME_BATCH_DRAIN = 2048
+# Backpressure: when full, recv thread blocks on put() so the client’s TCP window applies backpressure.
+_GAME_INBOUND_MAXSIZE = 8192
+# Pristine-heightmap chunk columns (no setblock/dig) — key (chunk_x, chunk_z).
+_MAX_CHUNK_COLUMN_CACHE = 512
+# Dedicated workers for spawn chunk generate/load (and future parallel encode paths).
+_CHUNK_WORKER_THREADS = 8
+# Concurrent client connection handlers (handshake + login + play; one job per TCP connection).
+_NETWORK_WORKER_THREADS = 4
+
+# Face indices match vanilla BlockFace order used by block_place / digging (wiki.vg).
+_FACE_DELTAS = (
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    (-1, 0, 0),
+    (1, 0, 0),
+)
+
+_FALLBACK_BLOCK_DEFAULT_STATE = {
+    "minecraft:air": 0,
+    "minecraft:stone": 1,
+    "minecraft:grass_block": 9,
+    "minecraft:chest": 3010,
+}
+
+_BLOCK_DEFAULT_STATE_CACHE: dict[str, int] | None = None
+
+
+def _block_default_state_lookup(name: str) -> int | None:
+    global _BLOCK_DEFAULT_STATE_CACHE
+    if _BLOCK_DEFAULT_STATE_CACHE is None:
+        merged: dict[str, int] = dict(_FALLBACK_BLOCK_DEFAULT_STATE)
+        root = Path(__file__).resolve().parent.parent.parent / "node_modules"
+        root = root / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.4" / "blocks.json"
+        if root.is_file():
+            try:
+                for b in json.loads(root.read_text(encoding="utf-8")):
+                    n = str(b["name"])
+                    ds = int(b["defaultState"])
+                    merged[n] = ds
+                    merged["minecraft:" + n] = ds
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        _BLOCK_DEFAULT_STATE_CACHE = merged
+    key = name.strip()
+    if key in _BLOCK_DEFAULT_STATE_CACHE:
+        return _BLOCK_DEFAULT_STATE_CACHE[key]
+    if not key.startswith("minecraft:"):
+        alt = "minecraft:" + key
+        if alt in _BLOCK_DEFAULT_STATE_CACHE:
+            return _BLOCK_DEFAULT_STATE_CACHE[alt]
+    return None
+
+
+_ITEM_ID_TO_NAME: dict[int, str] | None = None
+
+
+def _item_registry_name(item_id: int) -> str | None:
+    """Resolve registry item id from mc-data ``items.json`` (matches Slot.itemId)."""
+    global _ITEM_ID_TO_NAME
+    if _ITEM_ID_TO_NAME is None:
+        merged: dict[int, str] = {}
+        root = Path(__file__).resolve().parent.parent.parent / "node_modules"
+        path = root / "minecraft-data" / "minecraft-data" / "data" / "pc" / "1.21.4" / "items.json"
+        if path.is_file():
+            try:
+                for it in json.loads(path.read_text(encoding="utf-8")):
+                    merged[int(it["id"])] = str(it["name"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        _ITEM_ID_TO_NAME = merged
+    return _ITEM_ID_TO_NAME.get(item_id)
+
+
+def _hotbar_index_from_creative_slot(slot: int) -> int | None:
+    """Survival-style creative packet uses 0–8 for hotbar; some flows use 36–44."""
+    if 0 <= slot <= 8:
+        return slot
+    if 36 <= slot <= 44:
+        return slot - 36
+    return None
+
+
+class _LockedSendCodec:
+    """Serialize ``send_packet`` when multiple threads share one connection (main + chat)."""
+
+    __slots__ = ("_inner", "_lock")
+
+    def __init__(self, inner: PacketCodec, lock: threading.Lock):
+        self._inner = inner
+        self._lock = lock
+
+    def send_packet(self, packet_id: int, body: bytes = b"") -> None:
+        with self._lock:
+            self._inner.send_packet(packet_id, body)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class SLiteServer:
+    def __init__(self, config: ServerConfig):
+        self.config = config
+        self._server_socket: socket.socket | None = None
+        self._online_players = 0
+        self._stop_event = threading.Event()
+        self._world = FlatWorld()
+        self._world_lock = threading.RLock()
+        self._world_min_y = -64
+        self._world_height = 384
+        # Keep chunk streaming behind config switch until encoder is fully validated.
+        self._enable_chunk_packet = bool(config.enable_chunk_packets)
+        self._chunk_biome_id = 0
+        # Fully procedural chunks with no overrides in column — reuse encoded bytes + heightmap.
+        self._chunk_column_cache: dict[tuple[int, int], tuple[bytes, tuple[int, ...]]] = {}
+        # Spawn-area columns preloaded at startup (disk or generated); kept out of LRU eviction.
+        # Other columns persist under world_dir/chunks and load via disk on cache miss.
+        self._spawn_chunk_persistent: dict[tuple[int, int], tuple[bytes, tuple[int, ...]]] = {}
+        self._chunk_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_CHUNK_WORKER_THREADS,
+            thread_name_prefix="sliteserver-chunk",
+        )
+        self._client_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_NETWORK_WORKER_THREADS,
+            thread_name_prefix="sliteserver-client",
+        )
+        self._level_world_age = 0
+        self._level_day_time = 1000
+        self._last_broadcast_day_time: int | None = None
+        self._world_clock_lock = threading.Lock()
+        self._world_clock_last_mono: float | None = None
+        self._mp_runtime: MPRuntime | None = None
+        self._play_sessions = 0
+        self._play_sessions_lock = threading.Lock()
+
+    @classmethod
+    def from_default_config(cls) -> "SLiteServer":
+        root = Path(__file__).resolve().parent.parent
+        config_path = root / "server.json"
+        return cls(ServerConfig.load(config_path))
+
+    def serve_forever(self) -> None:
+        root_log = logging.getLogger()
+        lvl = getattr(logging, self.config.log_level.upper(), logging.INFO)
+        root_log.setLevel(lvl)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            self._server_socket = server
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.settimeout(1.0)
+            server.bind((self.config.host, self.config.port))
+            server.listen()
+            logging.info("SLiteServer listening on %s:%s", self.config.host, self.config.port)
+            logging.info(
+                "Client handler threads: %d | Chunk worker threads: %d",
+                _NETWORK_WORKER_THREADS,
+                _CHUNK_WORKER_THREADS,
+            )
+            logging.info("Chunk packet streaming enabled: %s", self._enable_chunk_packet)
+            if self.config.enable_multiprocessing:
+                self._mp_runtime = MPRuntime(self)
+                self._mp_runtime.start()
+            if self.config.pregenerate_spawn:
+                self._prepare_spawn_chunks()
+
+            self._tcp_accept_loop()
+
+    def _tcp_accept_loop(self) -> None:
+        """Accept connections until :attr:`_stop_event` (listening socket must already be bound)."""
+        server = self._server_socket
+        if server is None:
+            return
+        while not self._stop_event.is_set():
+            try:
+                conn, addr = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._stop_event.is_set():
+                    break
+                raise
+            self._client_executor.submit(self._handle_client, conn, addr)
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        fc = getattr(self, "_four_cluster", None)
+        if fc is not None:
+            try:
+                fc.shutdown()
+            except Exception:
+                pass
+            setattr(self, "_four_cluster", None)
+        if self._mp_runtime is not None:
+            try:
+                self._mp_runtime.stop()
+            except Exception:
+                pass
+            self._mp_runtime = None
+        if self._server_socket is not None:
+            try:
+                self._server_socket.close()
+            except OSError:
+                pass
+        try:
+            self._client_executor.shutdown(wait=True, cancel_futures=False)
+        except Exception:
+            pass
+        try:
+            self._chunk_executor.shutdown(wait=True, cancel_futures=False)
+        except Exception:
+            pass
+
+    def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
+        conn.settimeout(15)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        codec = PacketCodec(conn)
+        try:
+            packet_id, payload = codec.recv_packet()
+            if packet_id != 0x00:
+                return
+
+            stream = io.BytesIO(payload)
+            client_protocol = codec.read_varint(stream)
+            server_address = codec.read_string(stream)
+            server_port = codec.read_ushort(stream)
+            next_state = codec.read_varint(stream)
+
+            logging.info(
+                "Handshake from %s protocol=%s host=%s port=%s state=%s",
+                addr,
+                client_protocol,
+                server_address,
+                server_port,
+                next_state,
+            )
+
+            if next_state == 1:
+                self._handle_status(codec)
+            elif next_state == 2:
+                self._handle_login_phase2(codec)
+        except (ConnectionError, EOFError, OSError, ValueError) as exc:
+            logging.warning("Client %s disconnected (%s)", addr, exc)
+        finally:
+            conn.close()
+
+    def _handle_status(self, codec: PacketCodec) -> None:
+        packet_id, _ = codec.recv_packet()
+        if packet_id != 0x00:
+            return
+
+        status = {
+            "version": {
+                "name": self.config.version_name,
+                "protocol": self.config.protocol_version,
+            },
+            "players": {
+                "max": self.config.max_players,
+                "online": self._online_players,
+                "sample": [],
+            },
+            "description": {"text": self.config.motd},
+        }
+        if self.config.favicon:
+            status["favicon"] = self.config.favicon
+
+        codec.send_packet(0x00, codec.write_json(status))
+
+        ping_packet_id, ping_payload = codec.recv_packet()
+        if ping_packet_id != 0x01:
+            return
+        ping_stream = io.BytesIO(ping_payload)
+        ping_value = codec.read_long(ping_stream)
+        codec.send_packet(0x01, codec.write_long(ping_value))
+
+    def _handle_login_phase2(self, codec: PacketCodec) -> None:
+        packet_id, payload = codec.recv_packet()
+        if packet_id != LOGIN_SB_LOGIN_START:
+            return
+
+        stream = io.BytesIO(payload)
+        player_name = codec.read_string(stream)
+
+        player_uuid: uuid.UUID
+        remaining = len(payload) - stream.tell()
+        if remaining == 16:
+            # Some versions send UUID directly after player name.
+            player_uuid = codec.read_uuid(stream)
+        elif remaining >= 17:
+            # Some versions use optional UUID: bool + UUID.
+            has_uuid = codec.read_bool(stream)
+            if has_uuid and (len(payload) - stream.tell()) >= 16:
+                player_uuid = codec.read_uuid(stream)
+            else:
+                player_uuid = self._offline_uuid(player_name)
+        else:
+            player_uuid = self._offline_uuid(player_name)
+
+        logging.info("Login Start name=%s uuid=%s", player_name, player_uuid)
+
+        # Offline-mode path: no encryption, direct Login Success.
+        login_success_body = codec.write_uuid(player_uuid) + codec.write_string(player_name) + b"\x00"
+        codec.send_packet(LOGIN_CB_LOGIN_SUCCESS, login_success_body)
+        logging.info("Login Success sent to %s (waiting for Login Acknowledged)", player_name)
+
+        ack_id, _ = codec.recv_packet()
+        if ack_id != LOGIN_SB_LOGIN_ACKNOWLEDGED:
+            return
+
+        if self._handle_configuration_phase2(codec, player_name):
+            self._handle_play_phase3_minimal(codec, player_name, player_uuid)
+
+    def _handle_configuration_phase2(self, codec: PacketCodec, player_name: str) -> bool:
+        # Minimal configuration placeholders for current phase.
+        self._send_config_brand(codec)
+        self._send_feature_flags(codec)
+        self._send_known_packs(codec)
+
+        # Try to receive a few client packets (known packs/client info), but never block long.
+        self._drain_configuration_packets(codec, player_name, limit=4, timeout_s=0.2)
+
+        # Send the minimal registry listing required for vanilla clients to accept Login(play).
+        self._send_minimal_registry_data(codec)
+        self._send_empty_update_tags(codec)
+
+        codec.send_packet(CONFIG_CB_FINISH, b"")
+
+        # Client may send packets in different order; consume a few and
+        # wait for finish ack.
+        for _ in range(16):
+            packet_id, payload = codec.recv_packet()
+            logging.info("CFG recv from %s: packet_id=0x%02X len=%d", player_name, packet_id, len(payload))
+            if packet_id == CONFIG_SB_FINISH_ACK:
+                logging.info("Configuration ack received from %s", player_name)
+                return True
+
+        logging.info("Configuration not finished by %s (phase 2 placeholder)", player_name)
+        return False
+
+    def _play_network_recv_loop(
+        self,
+        codec: PacketCodec,
+        inbound_fast: queue.Queue,
+        inbound_priority: queue.PriorityQueue,
+        chat_queue: queue.Queue,
+        stop_recv: threading.Event,
+        player_name: str,
+        player_state: dict,
+    ) -> None:
+        """Blocking recv; chat / fast path / gameplay by priority (movement before blocks before misc)."""
+        seq_it = player_state["_pq_seq"]
+        try:
+            while not stop_recv.is_set():
+                packet_id, payload = codec.recv_packet()
+                if packet_id in _PLAY_CHAT_PACKET_IDS:
+                    chat_queue.put((packet_id, payload))
+                elif packet_id in _PLAY_FAST_PATH_IDS:
+                    inbound_fast.put((packet_id, payload))
+                else:
+                    pr = _game_packet_priority(packet_id)
+                    inbound_priority.put((pr, next(seq_it), (packet_id, payload)))
+        except (ConnectionError, EOFError, OSError, ValueError) as exc:
+            logging.info("Play network recv ended (%s): %s", player_name, exc)
+        finally:
+            stop_recv.set()
+            for qname, q in (
+                ("fast", inbound_fast),
+                ("priority_game", inbound_priority),
+                ("chat", chat_queue),
+            ):
+                try:
+                    if isinstance(q, queue.PriorityQueue):
+                        q.put((-1, next(seq_it), (_PLAY_RECV_CLOSED, b"")), timeout=5.0)
+                    else:
+                        q.put((_PLAY_RECV_CLOSED, b""), timeout=5.0)
+                except queue.Full:
+                    logging.warning("Play queue %s stuck full for %s", qname, player_name)
+
+    def _play_chat_loop(
+        self,
+        codec: PacketCodec,
+        player_name: str,
+        player_state: dict,
+        chat_queue: queue.Queue,
+        stop_recv: threading.Event,
+    ) -> None:
+        sess = player_state["_session_lock"]
+        while True:
+            try:
+                packet_id, payload = chat_queue.get(timeout=0.5)
+            except queue.Empty:
+                if stop_recv.is_set():
+                    break
+                continue
+
+            if packet_id == _PLAY_RECV_CLOSED:
+                break
+
+            if self.config.log_play_packets:
+                pname = _PLAY_SB_PACKET_NAMES.get(packet_id, f"unknown_0x{packet_id:02x}")
+                logging.getLogger("sliteserver.play").debug(
+                    "CHAT SB %s id=0x%02x len=%d",
+                    pname,
+                    packet_id,
+                    len(payload),
+                )
+
+            with sess:
+                if packet_id == PLAY_SB_CHAT_COMMAND:
+                    self._handle_chat_command(codec, payload, player_state, player_name)
+                elif packet_id == PLAY_SB_CHAT_COMMAND_SIGNED:
+                    self._handle_chat_command_signed(codec, payload, player_state, player_name)
+                elif packet_id == PLAY_SB_CHAT_MESSAGE:
+                    self._handle_chat_message(codec, payload, player_state, player_name)
+
+    def _play_fast_loop(
+        self,
+        codec: PacketCodec,
+        player_name: str,
+        player_state: dict,
+        inbound_fast: queue.Queue,
+        stop_recv: threading.Event,
+    ) -> None:
+        """Ping / keep-alive / tick_end / chunk_batch: never wait behind chunk encode or session work."""
+        ka = player_state["_keepalive_emit"]
+        while True:
+            try:
+                packet_id, payload = inbound_fast.get(timeout=0.2)
+            except queue.Empty:
+                now = time.time()
+                if now - ka["last"] >= 10.0:
+                    codec.send_packet(PLAY_CB_KEEP_ALIVE, struct.pack(">q", ka["next_id"]))
+                    ka["next_id"] += 1
+                    ka["last"] = now
+                if stop_recv.is_set():
+                    break
+                continue
+
+            if packet_id == _PLAY_RECV_CLOSED:
+                break
+
+            if self.config.log_play_packets:
+                pname = _PLAY_SB_PACKET_NAMES.get(packet_id, f"unknown_0x{packet_id:02x}")
+                logging.getLogger("sliteserver.play").debug(
+                    "FAST SB %s id=0x%02x len=%d",
+                    pname,
+                    packet_id,
+                    len(payload),
+                )
+
+            if packet_id == PLAY_SB_KEEP_ALIVE and len(payload) == 8:
+                codec.send_packet(PLAY_CB_KEEP_ALIVE, payload)
+            elif packet_id == PLAY_SB_PING_REQUEST and len(payload) >= 8:
+                codec.send_packet(PLAY_CB_PING_RESPONSE, payload[:8])
+            elif packet_id == PLAY_SB_TICK_END:
+                pass
+            elif packet_id == PLAY_SB_CHUNK_BATCH_RECEIVED:
+                pass
+
+            now = time.time()
+            if now - ka["last"] >= 10.0:
+                codec.send_packet(PLAY_CB_KEEP_ALIVE, struct.pack(">q", ka["next_id"]))
+                ka["next_id"] += 1
+                ka["last"] = now
+
+    def _take_priority_game_batch(
+        self, inbound_priority: queue.PriorityQueue, stop_recv: threading.Event
+    ) -> list[tuple[int, bytes]] | None:
+        """Drain lowest-priority-number packets first (movement < block interact < other)."""
+        try:
+            _pr, _seq, first_item = inbound_priority.get(timeout=0.25)
+        except queue.Empty:
+            if stop_recv.is_set():
+                return None
+            return []
+        batch = [first_item]
+        for _ in range(_MAX_GAME_BATCH_DRAIN - 1):
+            try:
+                _p, _s, item = inbound_priority.get_nowait()
+                batch.append(item)
+            except queue.Empty:
+                break
+        return batch
+
+    def _play_game_loop(
+        self,
+        codec: PacketCodec,
+        player_name: str,
+        player_state: dict,
+        inbound_priority: queue.PriorityQueue,
+        stop_recv: threading.Event,
+    ) -> None:
+        sess = player_state["_session_lock"]
+        log_play = logging.getLogger("sliteserver.play")
+        log_tick = logging.getLogger("sliteserver.tick")
+        pq_seq = player_state["_pq_seq"]
+        while True:
+            batch = self._take_priority_game_batch(inbound_priority, stop_recv)
+            if batch is None:
+                break
+
+            if batch:
+                merged = _coalesce_movement_packets(batch)
+                burst_trimmed = False
+                if self.config.movement_burst_enabled:
+                    merged, burst_trimmed = _trim_movement_burst_run(
+                        merged,
+                        window_sec=self.config.movement_burst_window_sec,
+                        max_per_window=self.config.movement_burst_max_per_window,
+                        keep_tail=self.config.movement_burst_keep_tail,
+                        player_state=player_state,
+                        now_mono=time.monotonic(),
+                    )
+                max_per = max(1, self.config.max_game_packets_per_tick)
+                has_closed = any(pid == _PLAY_RECV_CLOSED for pid, _ in merged)
+                if has_closed:
+                    to_process = merged
+                elif len(merged) > max_per:
+                    to_process = merged[:max_per]
+                    for pid, pl in merged[max_per:]:
+                        inbound_priority.put((_game_packet_priority(pid), next(pq_seq), (pid, pl)))
+                else:
+                    to_process = merged
+
+                tick_start = time.perf_counter()
+                need_chunk_sync = False
+                for packet_id, payload in to_process:
+                    if packet_id == _PLAY_RECV_CLOSED:
+                        return
+
+                    if self.config.log_play_packets:
+                        pname = _PLAY_SB_PACKET_NAMES.get(packet_id, f"unknown_0x{packet_id:02x}")
+                        log_play.debug(
+                            "GAME SB %s id=0x%02x len=%d",
+                            pname,
+                            packet_id,
+                            len(payload),
+                        )
+                    with sess:
+                        if packet_id == PLAY_SB_POSITION:
+                            self._apply_serverbound_position(payload, player_state)
+                        elif packet_id == PLAY_SB_POSITION_LOOK:
+                            self._apply_serverbound_position_look(payload, player_state)
+                        elif packet_id == PLAY_SB_LOOK:
+                            self._apply_serverbound_look(payload, player_state)
+                        elif packet_id == PLAY_SB_FLYING:
+                            self._apply_serverbound_flying(payload, player_state)
+                        elif packet_id == PLAY_SB_TELEPORT_CONFIRM:
+                            pass
+                        elif packet_id == PLAY_SB_ABILITIES:
+                            self._handle_serverbound_abilities(codec, payload, player_state)
+                        elif packet_id == PLAY_SB_PLAYER_INPUT:
+                            self._handle_serverbound_player_input(payload, player_state)
+                        elif packet_id == PLAY_SB_PLAYER_LOADED:
+                            pass
+                        elif packet_id == PLAY_SB_BLOCK_DIG:
+                            self._handle_block_dig(codec, payload, player_state)
+                        elif packet_id == PLAY_SB_USE_ENTITY:
+                            self._handle_use_entity(codec, payload, player_state)
+                        elif packet_id == PLAY_SB_SET_CREATIVE_SLOT:
+                            self._handle_set_creative_slot(codec, payload, player_state)
+                        elif packet_id == PLAY_SB_HELD_ITEM_SLOT:
+                            self._handle_held_item_slot(payload, player_state)
+                        elif packet_id == PLAY_SB_BLOCK_PLACE:
+                            self._handle_block_place(codec, payload, player_state)
+                        elif packet_id == PLAY_SB_CLOSE_WINDOW:
+                            self._handle_close_window(payload, player_state)
+                        elif packet_id == PLAY_SB_WINDOW_CLICK:
+                            self._handle_window_click(codec, payload, player_state)
+                        else:
+                            log_play.debug(
+                                "unhandled SB from %s: packet_id=0x%02X len=%d",
+                                player_name,
+                                packet_id,
+                                len(payload),
+                            )
+                        if packet_id in _PLAY_CHUNKXZ_SYNC_IDS:
+                            need_chunk_sync = True
+
+                if need_chunk_sync:
+                    player_state["_chunk_sync_deferred"] = True
+
+                if burst_trimmed and self.config.movement_burst_sync_client:
+                    with sess:
+                        self._maybe_send_burst_position_sync(codec, player_state)
+
+                elapsed_ms = (time.perf_counter() - tick_start) * 1000.0
+                target_ms = float(max(1, self.config.tick_time_ms))
+                if elapsed_ms > target_ms:
+                    now = time.time()
+                    last_log = player_state.setdefault("_last_cant_keep_up_log", 0.0)
+                    cooldown = max(0.1, self.config.cant_keep_up_log_cooldown_sec)
+                    if now - last_log >= cooldown:
+                        player_state["_last_cant_keep_up_log"] = now
+                        behind = elapsed_ms - target_ms
+                        ticks_equiv = behind / target_ms
+                        qsz = inbound_priority.qsize()
+                        log_tick.warning(
+                            "Can't keep up! Is the server overloaded? "
+                            "Running %.1fms behind (~%.2f× target tick); "
+                            "handled %d packets; priority_game queue=%d; player=%s",
+                            behind,
+                            ticks_equiv,
+                            len(to_process),
+                            qsz,
+                            player_name,
+                        )
+
+                if self._mp_runtime is not None:
+                    self._mp_runtime.notify_tick_ms(elapsed_ms)
+
+            if player_state.get("_chunk_sync_deferred") and inbound_priority.empty():
+                self._sync_chunks_if_chunk_column_changed(codec, player_state)
+                player_state["_chunk_sync_deferred"] = False
+
+            now_sim = time.monotonic()
+            last_sim = player_state.get("_last_sim_time")
+            if last_sim is None:
+                player_state["_last_sim_time"] = now_sim
+                sim_dt = 0.0
+            else:
+                sim_dt = min(1.0, now_sim - last_sim)
+                player_state["_last_sim_time"] = now_sim
+            self._world_sim_tick(codec, player_state, sim_dt)
+
+    def _apply_loaded_player_state(self, player_state: dict, loaded: dict) -> None:
+        """Overlay keys from ``player_data_storage.load_player_dat`` onto fresh defaults."""
+        for key in (
+            "x",
+            "y",
+            "z",
+            "yaw",
+            "pitch",
+            "health",
+            "food",
+            "saturation",
+            "exhaustion",
+            "xp_level",
+            "total_xp",
+            "experience_bar",
+            "selected_hotbar",
+        ):
+            if key in loaded:
+                player_state[key] = loaded[key]
+        if "gamemode" in loaded:
+            g = str(loaded["gamemode"]).lower()
+            if g in _GAMEMODE_TO_BYTE:
+                player_state["gamemode"] = g
+        if "ability_flags" in loaded:
+            player_state["ability_flags"] = int(loaded["ability_flags"])
+        elif player_state.get("gamemode") == "creative":
+            player_state["ability_flags"] = ABILITY_FLAGS_CREATIVE_DEFAULT
+        else:
+            player_state["ability_flags"] = 0
+        if "hotbar_item_id" in loaded and "hotbar_item_count" in loaded:
+            ids = loaded["hotbar_item_id"]
+            cnts = loaded["hotbar_item_count"]
+            player_state["hotbar_item_id"] = [ids[i] if i < len(ids) else None for i in range(9)]
+            player_state["hotbar_item_count"] = [
+                int(cnts[i]) if i < len(cnts) else 0 for i in range(9)
+            ]
+
+    def _handle_play_phase3_minimal(
+        self, codec: PacketCodec, player_name: str, player_uuid: uuid.UUID
+    ) -> None:
+        vd = max(2, min(32, self.config.view_distance))
+        player_state = {
+            "x": 0.0,
+            "y": float(self._world.height_at(0, 0) + 2),
+            "z": 0.0,
+            "yaw": 0.0,
+            "pitch": 0.0,
+            "on_ground": False,
+            "last_chunk_x": -999999,
+            "last_chunk_z": -999999,
+            "view_distance": vd,
+            "loaded_chunks": set(),
+            "next_window_id": 1,
+            "inventory_state_id": 1,
+            "open_window_id": None,
+            "open_window_slots": None,
+            "open_chest_pos": None,
+            "teleport_id": 2,
+            "gamemode": self.config.default_gamemode,
+            "ability_flags": ABILITY_FLAGS_CREATIVE_DEFAULT
+            if self.config.default_gamemode == "creative"
+            else 0,
+            "health": 20.0,
+            "food": 20,
+            "saturation": 5.0,
+            "xp_level": 0,
+            "total_xp": 0,
+            "experience_bar": 0.0,
+            "exhaustion": 0.0,
+            "_iframes_until": 0.0,
+            "_starvation_accum": 0.0,
+            "_next_entity_id": 2,
+            "_world_entities": [],
+            "_mob_rng": random.Random((hash(player_name) ^ (self._world.seed * 1315423911)) & 0xFFFFFFFF),
+            "_spawn_accum_creature": 0.0,
+            "_spawn_accum_monster": 0.0,
+            "_last_sim_time": None,
+            "input_bits": 0,
+            "sneaking": False,
+            "sprinting_input": False,
+            "_session_lock": threading.RLock(),
+            "_chunk_sync_lock": threading.Lock(),
+            "_keepalive_emit": {"last": time.time(), "next_id": 1},
+            "hotbar_item_id": [None] * 9,
+            "hotbar_item_count": [0] * 9,
+            "selected_hotbar": 0,
+            "_pq_seq": itertools.count(),
+            "_chunk_sync_deferred": False,
+            "player_uuid": player_uuid,
+        }
+
+        saved: dict | None = None
+        if self.config.persist_player_data:
+            saved = load_player_dat(self._world_directory(), player_uuid)
+        if saved:
+            self._apply_loaded_player_state(player_state, saved)
+
+        self._send_play_login(codec, player_state)
+        self._send_start_waiting_chunks_event(codec)
+        self._send_spawn_position(codec, 0, self._world.height_at(0, 0), 0)
+        join_cx = int(math.floor(float(player_state["x"]))) // 16
+        join_cz = int(math.floor(float(player_state["z"]))) // 16
+        self._send_update_view_position(codec, join_cx, join_cz)
+        self._send_update_view_distance(codec, vd)
+        self._send_update_time(
+            codec,
+            world_age=self._level_world_age,
+            day_time=self._level_day_time,
+        )
+        self._send_initial_position(
+            codec,
+            float(player_state["x"]),
+            float(player_state["y"]),
+            float(player_state["z"]),
+            float(player_state.get("yaw", 0.0)),
+            float(player_state.get("pitch", 0.0)),
+        )
+        self._send_player_abilities(codec, player_state)
+        self._send_health_and_experience(codec, player_state)
+        self._sync_player_hotbar(codec, player_state)
+        self._send_declare_commands(codec)
+        if self.config.sync_recipes:
+            for pid, payload in login_recipe_sync_packets():
+                codec.send_packet(pid, payload)
+        if self.config.demo_spawn_entity:
+            self._spawn_demo_entities(codec, player_state)
+
+        # Avoid handshake/login timeout while idle in play; recv blocks until client sends data.
+        codec.sock.settimeout(None)
+
+        send_lock = threading.Lock()
+        play_codec = _LockedSendCodec(codec, send_lock)
+        # Fast queue bounded so ping/KA drain without backlog; gameplay uses PriorityQueue
+        # (movement before block dig/place before inventory/misc; chunk sync deferred until backlog drains).
+        inbound_fast: queue.Queue = queue.Queue(4096)
+        inbound_priority: queue.PriorityQueue = queue.PriorityQueue(_GAME_INBOUND_MAXSIZE)
+        chat_queue: queue.Queue = queue.Queue(0)
+        stop_recv = threading.Event()
+        chat_thread = threading.Thread(
+            target=self._play_chat_loop,
+            args=(play_codec, player_name, player_state, chat_queue, stop_recv),
+            name=f"chat-{player_name}",
+            daemon=True,
+        )
+        fast_thread = threading.Thread(
+            target=self._play_fast_loop,
+            args=(play_codec, player_name, player_state, inbound_fast, stop_recv),
+            name=f"fast-{player_name}",
+            daemon=True,
+        )
+        recv_thread = threading.Thread(
+            target=self._play_network_recv_loop,
+            args=(codec, inbound_fast, inbound_priority, chat_queue, stop_recv, player_name, player_state),
+            name=f"net-{player_name}",
+            daemon=True,
+        )
+        chat_thread.start()
+        fast_thread.start()
+        recv_thread.start()
+        try:
+            with self._play_sessions_lock:
+                self._play_sessions += 1
+                self._online_players = self._play_sessions
+            if self._mp_runtime is not None:
+                self._mp_runtime.set_players(self._play_sessions)
+            # Do not block the play main loop on the first chunk batch (can be 100+ packets / seconds
+            # of CPU). Otherwise keep-alive and all other inbound processing wait and logs appear "late".
+            if self._enable_chunk_packet:
+
+                def bootstrap_initial_chunks() -> None:
+                    try:
+                        self._sync_player_chunks(play_codec, player_state)
+                    except Exception as exc:
+                        logging.exception("Initial chunk sync failed for %s: %s", player_name, exc)
+
+                threading.Thread(
+                    target=bootstrap_initial_chunks,
+                    name=f"chunks-{player_name}",
+                    daemon=True,
+                ).start()
+            logging.info("Entered play for %s (view_distance=%s)", player_name, vd)
+            self._play_game_loop(play_codec, player_name, player_state, inbound_priority, stop_recv)
+        finally:
+            with self._play_sessions_lock:
+                self._play_sessions -= 1
+                self._online_players = self._play_sessions
+            if self._mp_runtime is not None:
+                self._mp_runtime.set_players(self._play_sessions)
+            stop_recv.set()
+            try:
+                codec.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            chat_thread.join(timeout=5.0)
+            fast_thread.join(timeout=5.0)
+            recv_thread.join(timeout=5.0)
+            if self.config.persist_player_data:
+                try:
+                    save_player_dat(self._world_directory(), player_state)
+                except Exception as exc:
+                    logging.getLogger("sliteserver.playerdata").warning(
+                        "Persist player failed for %s: %s", player_name, exc
+                    )
+
+    def _send_play_login(self, codec: PacketCodec, player_state: dict) -> None:
+        body = bytearray()
+        body += struct.pack(">i", 1)  # entityId
+        body += codec.write_bool(bool(self.config.hardcore))
+        body += codec.write_varint(1) + codec.write_identifier("minecraft:overworld")  # worldNames
+        body += codec.write_varint(self.config.max_players)
+        vd = max(2, min(32, self.config.view_distance))
+        body += codec.write_varint(vd)  # viewDistance
+        body += codec.write_varint(vd)  # simulationDistance
+        body += codec.write_bool(False)  # reducedDebugInfo
+        body += codec.write_bool(True)  # enableRespawnScreen
+        body += codec.write_bool(False)  # doLimitedCrafting
+        body += codec.write_varint(0)  # SpawnInfo.dimension (id in dimension_type registry)
+        body += codec.write_identifier("minecraft:overworld")  # SpawnInfo.name
+        body += struct.pack(">q", 0)  # hashedSeed
+        gm_raw = str(player_state.get("gamemode", self.config.default_gamemode)).lower()
+        gm = gm_raw if gm_raw in _GAMEMODE_TO_BYTE else self.config.default_gamemode
+        body += struct.pack(">b", _GAMEMODE_TO_BYTE.get(str(gm).lower(), 0))
+        body += struct.pack(">B", 0xFF)  # previousGamemode undefined
+        body += codec.write_bool(False)  # isDebug
+        body += codec.write_bool(True)  # isFlat
+        body += codec.write_bool(False)  # death optional absent
+        body += codec.write_varint(0)  # portalCooldown
+        body += codec.write_varint(63)  # seaLevel
+        body += codec.write_bool(False)  # enforcesSecureChat
+        codec.send_packet(PLAY_CB_LOGIN, bytes(body))
+
+    def _send_start_waiting_chunks_event(self, codec: PacketCodec) -> None:
+        body = struct.pack(">Bf", 13, 0.0)
+        codec.send_packet(PLAY_CB_GAME_EVENT, body)
+
+    def _send_initial_position(
+        self,
+        codec: PacketCodec,
+        x: float,
+        y: float,
+        z: float,
+        yaw: float = 0.0,
+        pitch: float = 0.0,
+    ) -> None:
+        body = bytearray()
+        body += codec.write_varint(1)  # teleportId
+        body += struct.pack(">d", x)  # x
+        body += struct.pack(">d", y)  # y
+        body += struct.pack(">d", z)  # z
+        body += struct.pack(">d", 0.0)  # dx
+        body += struct.pack(">d", 0.0)  # dy
+        body += struct.pack(">d", 0.0)  # dz
+        body += struct.pack(">f", yaw)
+        body += struct.pack(">f", pitch)
+        body += struct.pack(">I", 0)  # flags bitset
+        codec.send_packet(PLAY_CB_POSITION, bytes(body))
+
+    def _send_player_abilities(self, codec: PacketCodec, player_state: dict) -> None:
+        """Clientbound Player Abilities: flags i8, flyingSpeed f32, walkingSpeed f32 (protocol 769)."""
+        flags = int(player_state.get("ability_flags", ABILITY_FLAGS_CREATIVE_DEFAULT))
+        flags = max(-128, min(127, flags))
+        flying_speed = 0.05
+        walking_speed = 0.1
+        body = struct.pack(">bff", flags, flying_speed, walking_speed)
+        codec.send_packet(PLAY_CB_PLAYER_ABILITIES, body)
+
+    def _send_health_and_experience(self, codec: PacketCodec, player_state: dict) -> None:
+        """Survival HUD: health / hunger / saturation + XP bar (protocol update_health / experience)."""
+        hp = struct.pack(
+            ">f",
+            float(player_state.get("health", 20.0)),
+        )
+        hp += PacketCodec.write_varint(int(player_state.get("food", 20)))
+        hp += struct.pack(">f", float(player_state.get("saturation", 5.0)))
+        codec.send_packet(PLAY_CB_UPDATE_HEALTH, hp)
+        bar = float(player_state.get("experience_bar", 0.0))
+        lvl = int(player_state.get("xp_level", 0))
+        total = int(player_state.get("total_xp", 0))
+        xp = struct.pack(">f", bar) + PacketCodec.write_varint(lvl) + PacketCodec.write_varint(total)
+        codec.send_packet(PLAY_CB_EXPERIENCE, xp)
+
+    def _sync_player_hotbar(self, codec: PacketCodec, player_state: dict) -> None:
+        for i in range(9):
+            self._send_hotbar_set_slot(codec, player_state, i)
+
+    def _send_declare_commands(self, codec: PacketCodec) -> None:
+        if not self.config.enable_commands:
+            return
+        codec.send_packet(PLAY_CB_DECLARE_COMMANDS, build_declare_commands())
+
+    def _spawn_mob_death_loot(self, codec: PacketCodec, player_state: dict, ent: dict) -> None:
+        if not self.config.mob_death_drops:
+            return
+        drops = drop_items_for_mob(str(ent.get("short_name", "")))
+        if not drops:
+            return
+        bx = float(ent["x"])
+        by = float(ent["y"])
+        bz = float(ent["z"])
+        n = len(drops)
+        for i, (iid, cnt) in enumerate(drops):
+            j = float(i) - 0.5 * float(n - 1)
+            wx = bx + 0.18 * j
+            wy = by + 0.15
+            wz = bz + 0.18 * j
+            self._spawn_item_drop_entity(codec, player_state, wx, wy, wz, iid, stack_count=cnt)
+
+    def _send_hotbar_set_slot(self, codec: PacketCodec, player_state: dict, hotbar_index: int) -> None:
+        st = int(player_state["inventory_state_id"])
+        player_state["inventory_state_id"] = st + 1
+        net_slot = hotbar_network_slot_index(hotbar_index)
+        hid = player_state["hotbar_item_id"][hotbar_index]
+        cnt = int(player_state["hotbar_item_count"][hotbar_index])
+        if hid is None or cnt <= 0:
+            slot_b = encode_slot_bytes(None, 0)
+        else:
+            slot_b = encode_slot_bytes(int(hid), cnt)
+        body = (
+            PacketCodec.write_varint(0)
+            + PacketCodec.write_varint(st)
+            + struct.pack(">h", net_slot)
+            + slot_b
+        )
+        codec.send_packet(PLAY_CB_SET_SLOT, bytes(body))
+
+    def _pickup_nearby_item_entities(self, codec: PacketCodec, player_state: dict) -> None:
+        if player_state.get("gamemode") == "spectator":
+            return
+        px = float(player_state["x"])
+        py = float(player_state["y"])
+        pz = float(player_state["z"])
+        r_pick = 1.35
+        r2 = r_pick * r_pick
+        ids = player_state["hotbar_item_id"]
+        cnts = player_state["hotbar_item_count"]
+        new_list: list[dict] = []
+        for ent in player_state.get("_world_entities") or []:
+            if ent.get("kind") != "item":
+                new_list.append(ent)
+                continue
+            dx = float(ent["x"]) - px
+            dy = float(ent["y"]) - py
+            dz = float(ent["z"]) - pz
+            if dx * dx + dy * dy + dz * dz > r2:
+                new_list.append(ent)
+                continue
+            item_id = int(ent["item_id"])
+            stack_sz = max(1, int(ent.get("count", 1)))
+            updates, leftover = try_merge_into_hotbar(ids, cnts, item_id, stack_sz)
+            picked = stack_sz - leftover
+            if picked <= 0:
+                new_list.append(ent)
+                continue
+            cb = (
+                PacketCodec.write_varint(int(ent["eid"]))
+                + PacketCodec.write_varint(1)
+                + PacketCodec.write_varint(picked)
+            )
+            codec.send_packet(PLAY_CB_COLLECT, cb)
+            seen: set[int] = set()
+            for si, _ in updates:
+                if si in seen:
+                    continue
+                seen.add(si)
+                self._send_hotbar_set_slot(codec, player_state, si)
+            if leftover > 0:
+                ent["count"] = leftover
+                meta = self._encode_item_entity_metadata(item_id, leftover)
+                codec.send_packet(PLAY_CB_ENTITY_METADATA, PacketCodec.write_varint(int(ent["eid"])) + meta)
+                new_list.append(ent)
+            else:
+                dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(int(ent["eid"]))
+                codec.send_packet(PLAY_CB_ENTITY_DESTROY, dbuf)
+        player_state["_world_entities"] = new_list
+
+    def _spawn_tracked_mob(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        x: float,
+        y: float,
+        z: float,
+        short_name: str,
+        *,
+        spawn_cat: str | None = None,
+    ) -> bool:
+        """Spawn any mob type + metadata end marker; optional spawn category for caps/despawn."""
+        entries = entity_type_registry_entries()
+        if not entries:
+            return False
+        short = short_name.replace("minecraft:", "").strip().lower()
+        key = f"minecraft:{short}"
+        if key not in entries:
+            return False
+        tid = entries.index(key)
+        eid = int(player_state["_next_entity_id"])
+        player_state["_next_entity_id"] = eid + 1
+        body = bytearray()
+        body += PacketCodec.write_varint(eid)
+        body += PacketCodec.write_uuid(uuid.uuid4())
+        body += PacketCodec.write_varint(tid)
+        body += struct.pack(">ddd", x, y, z)
+        body += struct.pack(">bbb", 0, 0, 0)
+        body += PacketCodec.write_varint(0)
+        body += struct.pack(">hhh", 0, 0, 0)
+        codec.send_packet(PLAY_CB_SPAWN_ENTITY, bytes(body))
+        codec.send_packet(PLAY_CB_ENTITY_METADATA, PacketCodec.write_varint(eid) + b"\xff")
+        ent: dict = {
+            "eid": eid,
+            "kind": "mob",
+            "tid": tid,
+            "short_name": short,
+            "health": mob_default_health(short),
+            "x": x,
+            "y": y,
+            "z": z,
+            "ai_phase": random.uniform(0.0, 2.0 * math.pi),
+        }
+        if spawn_cat:
+            ent["spawn_cat"] = spawn_cat
+        player_state["_world_entities"].append(ent)
+        return True
+
+    def _demo_spawn_type_names(self) -> list[str]:
+        if self.config.demo_entity_types:
+            return [str(x) for x in self.config.demo_entity_types]
+        short = self.config.demo_entity_type.replace("minecraft:", "").strip()
+        return [short if short else "pig"]
+
+    def _spawn_demo_entities(self, codec: PacketCodec, player_state: dict) -> None:
+        """Spawn passive mobs around the player; tracked for minimal wander AI."""
+        names = self._demo_spawn_type_names()
+        n = max(len(names), 1)
+        base_x = float(player_state["x"])
+        base_y = float(player_state["y"])
+        base_z = float(player_state["z"])
+        radius = 3.0
+        for i, short in enumerate(names):
+            ang = (2.0 * math.pi * i) / n
+            x = base_x + radius * math.cos(ang)
+            z = base_z + radius * math.sin(ang)
+            self._spawn_tracked_mob(codec, player_state, x, base_y, z, short, spawn_cat=None)
+
+    @staticmethod
+    def _encode_item_entity_metadata(item_network_id: int, count: int = 1) -> bytes:
+        """Entity metadata index 8 ``item`` field — ``item_stack`` wire type (protocol 769)."""
+        buf = bytearray()
+        buf.append(8)
+        buf.extend(PacketCodec.write_varint(7))
+        buf.extend(PacketCodec.write_varint(count))
+        buf.extend(PacketCodec.write_varint(item_network_id))
+        buf.extend(PacketCodec.write_varint(0))
+        buf.extend(PacketCodec.write_varint(0))
+        buf.append(255)
+        return bytes(buf)
+
+    def _spawn_item_drop_entity(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        wx: float,
+        wy: float,
+        wz: float,
+        item_network_id: int,
+        *,
+        stack_count: int = 1,
+    ) -> None:
+        entries = entity_type_registry_entries()
+        if not entries or "minecraft:item" not in entries:
+            return
+        tid = entries.index("minecraft:item")
+        eid = int(player_state["_next_entity_id"])
+        player_state["_next_entity_id"] = eid + 1
+        body = bytearray()
+        body += PacketCodec.write_varint(eid)
+        body += PacketCodec.write_uuid(uuid.uuid4())
+        body += PacketCodec.write_varint(tid)
+        body += struct.pack(">ddd", wx, wy, wz)
+        body += struct.pack(">bbb", 0, 0, 0)
+        body += PacketCodec.write_varint(0)
+        body += struct.pack(">hhh", 0, 0, 0)
+        codec.send_packet(PLAY_CB_SPAWN_ENTITY, bytes(body))
+        cnt = max(1, min(item_max_stack(item_network_id), int(stack_count)))
+        meta = self._encode_item_entity_metadata(item_network_id, cnt)
+        codec.send_packet(PLAY_CB_ENTITY_METADATA, PacketCodec.write_varint(eid) + meta)
+        player_state["_world_entities"].append(
+            {
+                "eid": eid,
+                "kind": "item",
+                "tid": tid,
+                "x": wx,
+                "y": wy,
+                "z": wz,
+                "item_id": item_network_id,
+                "count": cnt,
+            }
+        )
+
+    def _spawn_block_drop_items(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        bx: int,
+        by: int,
+        bz: int,
+        broken_state_id: int,
+    ) -> None:
+        drops = drop_item_ids_for_block_state(broken_state_id)
+        if not drops:
+            return
+        n = len(drops)
+        for i, item_id in enumerate(drops):
+            j = float(i) - 0.5 * float(n - 1)
+            wx = bx + 0.5 + 0.12 * j
+            wy = by + 0.35
+            wz = bz + 0.5
+            self._spawn_item_drop_entity(codec, player_state, wx, wy, wz, item_id)
+
+    def _damage_player(self, codec: PacketCodec, player_state: dict, amount: float, yaw_degrees: float) -> None:
+        """Apply survival-style damage with invulnerability frames; hurt_animation toward entity id 1 (player)."""
+        gm = player_state.get("gamemode")
+        if gm in ("creative", "spectator"):
+            return
+        now = time.monotonic()
+        if now < float(player_state.get("_iframes_until", 0.0)):
+            return
+        player_state["_iframes_until"] = now + float(self.config.invulnerability_seconds)
+        hp = max(0.0, float(player_state.get("health", 20.0)) - amount)
+        player_state["health"] = hp
+        self._send_health_and_experience(codec, player_state)
+        yaw_rad = math.radians(yaw_degrees % 360.0)
+        hb = PacketCodec.write_varint(1) + struct.pack(">f", yaw_rad)
+        codec.send_packet(PLAY_CB_HURT_ANIMATION, bytes(hb))
+
+    def _tick_mob_entities(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+        """Random wander using relative moves (1/4096 block units)."""
+        if dt <= 0:
+            return
+        speed = max(0.0, float(self.config.mob_wander_speed))
+        if speed <= 0:
+            return
+        scale = 4096
+        for ent in player_state.get("_world_entities") or []:
+            if ent.get("kind") != "mob":
+                continue
+            phase = float(ent.get("ai_phase", 0.0))
+            phase += random.uniform(-1.6, 1.6) * dt
+            ent["ai_phase"] = phase
+            dx = math.cos(phase) * speed * dt
+            dz = math.sin(phase) * speed * dt
+            ox = float(ent["x"])
+            oy = float(ent["y"])
+            oz = float(ent["z"])
+            ent["x"] = ox + dx
+            ent["y"] = oy
+            ent["z"] = oz + dz
+            oxi = int(round(ox * scale))
+            oyi = int(round(oy * scale))
+            ozi = int(round(oz * scale))
+            nxi = int(round(ent["x"] * scale))
+            nyi = int(round(ent["y"] * scale))
+            nzi = int(round(ent["z"] * scale))
+            dxi = nxi - oxi
+            dyi = nyi - oyi
+            dzi = nzi - ozi
+            if dxi == 0 and dyi == 0 and dzi == 0:
+                continue
+            if abs(dxi) > 32767 or abs(dyi) > 32767 or abs(dzi) > 32767:
+                continue
+            pkt = (
+                PacketCodec.write_varint(int(ent["eid"]))
+                + struct.pack(">hhh", dxi, dyi, dzi)
+                + PacketCodec.write_bool(True)
+            )
+            codec.send_packet(PLAY_CB_REL_ENTITY_MOVE, pkt)
+
+    def _advance_world_clock(self) -> None:
+        """Single global day/night clock (wall monotonic) — avoids double-speed with multiple play threads."""
+        if not self.config.natural_day_cycle:
+            return
+        with self._world_clock_lock:
+            now = time.monotonic()
+            last = self._world_clock_last_mono
+            if last is None:
+                self._world_clock_last_mono = now
+                return
+            elapsed = min(2.0, now - last)
+            self._world_clock_last_mono = now
+            ticks = int(elapsed * 20)
+            if ticks < 1:
+                return
+            self._level_world_age += ticks
+            self._level_day_time = (self._level_day_time + ticks) % 24000
+
+    def _maybe_push_daylight(self, codec: PacketCodec) -> None:
+        if not self.config.natural_day_cycle:
+            return
+        if self._last_broadcast_day_time == self._level_day_time:
+            return
+        self._last_broadcast_day_time = self._level_day_time
+        self._send_update_time(codec, world_age=self._level_world_age, day_time=self._level_day_time)
+
+    def _despawn_distant_mobs(self, codec: PacketCodec, player_state: dict, horiz: float = 128.0) -> None:
+        """Wiki JE: natural mobs beyond player horizontal range — instant despawn for simplicity."""
+        px = float(player_state["x"])
+        pz = float(player_state["z"])
+        r2 = horiz * horiz
+        kept: list[dict] = []
+        kill: list[int] = []
+        for ent in player_state.get("_world_entities") or []:
+            if ent.get("kind") != "mob":
+                kept.append(ent)
+                continue
+            dx = float(ent["x"]) - px
+            dz = float(ent["z"]) - pz
+            if dx * dx + dz * dz > r2:
+                kill.append(int(ent["eid"]))
+            else:
+                kept.append(ent)
+        if kill:
+            buf = bytearray()
+            buf.extend(PacketCodec.write_varint(len(kill)))
+            for kid in kill:
+                buf.extend(PacketCodec.write_varint(kid))
+            codec.send_packet(PLAY_CB_ENTITY_DESTROY, bytes(buf))
+        player_state["_world_entities"] = kept
+
+    def _natural_mob_spawn_tick(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+        """Biome + rough light checks (``mob_spawn``) — not full mob caps / pack spawning."""
+        if not self.config.natural_mob_spawning or dt <= 0:
+            return
+        from .mob_spawn import count_spawn_cat, find_creature_spawn, find_monster_spawn
+
+        self._despawn_distant_mobs(codec, player_state)
+        rng = player_state["_mob_rng"]
+        cfg = self.config
+        player_state["_spawn_accum_creature"] = float(player_state.get("_spawn_accum_creature", 0.0)) + dt
+        player_state["_spawn_accum_monster"] = float(player_state.get("_spawn_accum_monster", 0.0)) + dt
+        day = self._level_day_time
+        px, pz = float(player_state["x"]), float(player_state["z"])
+
+        if player_state["_spawn_accum_creature"] >= cfg.mob_spawn_creature_interval_sec:
+            player_state["_spawn_accum_creature"] -= cfg.mob_spawn_creature_interval_sec
+            ents = player_state.get("_world_entities") or []
+            if count_spawn_cat(ents, "creature") < cfg.mob_cap_creature:
+                with self._world_lock:
+                    hit = find_creature_spawn(
+                        self._world,
+                        self._world._terrain,
+                        px,
+                        pz,
+                        day,
+                        rng,
+                    )
+                if hit:
+                    x, y, z, name = hit
+                    self._spawn_tracked_mob(codec, player_state, x, y, z, name, spawn_cat="creature")
+
+        if cfg.difficulty != "peaceful" and player_state["_spawn_accum_monster"] >= cfg.mob_spawn_monster_interval_sec:
+            player_state["_spawn_accum_monster"] -= cfg.mob_spawn_monster_interval_sec
+            ents = player_state.get("_world_entities") or []
+            if count_spawn_cat(ents, "monster") < cfg.mob_cap_monster:
+                with self._world_lock:
+                    hit = find_monster_spawn(
+                        self._world,
+                        self._world._terrain,
+                        px,
+                        pz,
+                        day,
+                        rng,
+                    )
+                if hit:
+                    x, y, z, name = hit
+                    self._spawn_tracked_mob(codec, player_state, x, y, z, name, spawn_cat="monster")
+
+    def _world_sim_tick(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+        """World clock, natural spawning, mob AI, hunger / exhaustion."""
+        if dt <= 0:
+            return
+        self._advance_world_clock()
+        self._maybe_push_daylight(codec)
+        self._natural_mob_spawn_tick(codec, player_state, dt)
+        self._tick_mob_entities(codec, player_state, dt)
+        self._pickup_nearby_item_entities(codec, player_state)
+        if not self.config.survival_mechanics:
+            return
+        gm = player_state.get("gamemode")
+        if gm not in ("survival", "adventure"):
+            return
+
+        prev_food = int(player_state.get("food", 20))
+        prev_sat = float(player_state.get("saturation", 5.0))
+
+        ex = float(player_state.get("exhaustion", 0.0))
+        ex += float(self.config.exhaustion_passive_per_sec) * dt
+        if player_state.get("sprinting_input"):
+            ex += float(self.config.exhaustion_sprint_per_sec) * dt
+
+        food = int(player_state.get("food", 20))
+        sat = float(player_state.get("saturation", 5.0))
+
+        while ex >= 4.0:
+            ex -= 4.0
+            if sat > 1e-6:
+                sat = max(0.0, sat - 1.0)
+            elif food > 0:
+                food -= 1
+            else:
+                break
+
+        player_state["exhaustion"] = ex
+        player_state["food"] = food
+        player_state["saturation"] = min(sat, float(food))
+
+        if prev_food != int(player_state["food"]) or abs(prev_sat - float(player_state["saturation"])) > 1e-6:
+            self._send_health_and_experience(codec, player_state)
+
+        food_i = int(player_state.get("food", 20))
+        if food_i <= 0:
+            acc = float(player_state.get("_starvation_accum", 0.0)) + dt
+            if acc >= 4.0:
+                acc -= 4.0
+                self._damage_player(codec, player_state, 1.0, float(player_state.get("yaw", 0.0)))
+            player_state["_starvation_accum"] = acc
+        else:
+            player_state["_starvation_accum"] = 0.0
+
+    def _handle_serverbound_abilities(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        """Serverbound abilities (e.g. creative flight toggle). Ack with clientbound abilities like vanilla."""
+        if len(payload) < 1:
+            return
+        raw = int(struct.unpack_from(">b", payload, 0)[0])
+        if player_state.get("gamemode") == "creative":
+            flags = raw | ABILITY_FLAGS_CREATIVE_DEFAULT
+        else:
+            flags = raw & 0xFF
+        flags = max(-128, min(127, flags))
+        player_state["ability_flags"] = flags
+        self._send_player_abilities(codec, player_state)
+
+    def _handle_serverbound_player_input(self, payload: bytes, player_state: dict) -> None:
+        """Bitflags: forward, back, left, right, jump, shift, sprint — matches minecraft-data order."""
+        if len(payload) < 1:
+            return
+        bits = payload[0]
+        player_state["input_bits"] = bits
+        player_state["sneaking"] = bool(bits & _INPUT_SHIFT)
+        player_state["sprinting_input"] = bool(bits & _INPUT_SPRINT)
+
+    def _send_spawn_position(self, codec: PacketCodec, x: int, y: int, z: int) -> None:
+        body = self._encode_position(x, y, z) + struct.pack(">f", 0.0)
+        codec.send_packet(PLAY_CB_SPAWN_POSITION, body)
+
+    def _send_update_view_position(self, codec: PacketCodec, chunk_x: int, chunk_z: int) -> None:
+        codec.send_packet(
+            PLAY_CB_UPDATE_VIEW_POSITION,
+            codec.write_varint(chunk_x) + codec.write_varint(chunk_z),
+        )
+
+    def _send_update_view_distance(self, codec: PacketCodec, view_distance: int) -> None:
+        codec.send_packet(PLAY_CB_UPDATE_VIEW_DISTANCE, codec.write_varint(view_distance))
+
+    def _send_update_time(self, codec: PacketCodec, world_age: int, day_time: int) -> None:
+        body = struct.pack(">q", world_age) + struct.pack(">q", day_time) + codec.write_bool(True)
+        codec.send_packet(PLAY_CB_UPDATE_TIME, body)
+
+    def _send_minimal_chunk(self, codec: PacketCodec, chunk_x: int, chunk_z: int) -> None:
+        # Hold ``_world_lock`` until MAP_CHUNK is queued so no ``_commit_world_block_change`` can
+        # run between building chunkData and sending it (otherwise Block Change can precede MAP_CHUNK
+        # on the wire but the client applies MAP_CHUNK last and restores broken blocks).
+        with self._world_lock:
+            body = bytearray()
+            body += struct.pack(">i", chunk_x)
+            body += struct.pack(">i", chunk_z)
+            chunk_data, world_surface = self._build_chunk_data_unlocked(chunk_x, chunk_z)
+            if self.config.validate_chunk_encoding:
+                self._validate_chunk_data(chunk_data, chunk_x, chunk_z)
+            body += self._encode_heightmaps_nbt(world_surface)
+            body += codec.write_varint(len(chunk_data))
+            body += chunk_data
+            body += codec.write_varint(0)  # blockEntities
+
+            light_sections = (self._world_height // 16) + 2
+            sky_mask = (1 << light_sections) - 1
+            body += self._encode_bitset([sky_mask])  # skyLightMask
+            body += self._encode_bitset([0])  # blockLightMask
+            body += self._encode_bitset([0])  # emptySkyLightMask
+            body += self._encode_bitset([sky_mask])  # emptyBlockLightMask
+            body += codec.write_varint(light_sections)  # skyLight arrays
+            full_sky = b"\xFF" * 2048
+            for _ in range(light_sections):
+                body += codec.write_varint(len(full_sky))
+                body += full_sky
+            body += codec.write_varint(0)  # blockLight arrays
+            codec.send_packet(PLAY_CB_MAP_CHUNK, bytes(body))
+
+    def _sync_chunks_if_chunk_column_changed(self, codec: PacketCodec, player_state: dict) -> None:
+        """Only load/unload chunks when the player crosses a chunk X/Z boundary (not every move packet)."""
+        if not self._enable_chunk_packet:
+            return
+        with player_state["_session_lock"]:
+            cx = int(math.floor(player_state["x"])) // 16
+            cz = int(math.floor(player_state["z"])) // 16
+            if cx != player_state["last_chunk_x"] or cz != player_state["last_chunk_z"]:
+                self._sync_player_chunks(codec, player_state)
+
+    def _sync_player_chunks(self, codec: PacketCodec, player_state: dict) -> None:
+        if not self._enable_chunk_packet:
+            return
+        with player_state["_chunk_sync_lock"]:
+            cx = int(math.floor(player_state["x"])) // 16
+            cz = int(math.floor(player_state["z"])) // 16
+            vd = int(player_state["view_distance"])
+            desired = {(cx + dx, cz + dz) for dx in range(-vd, vd + 1) for dz in range(-vd, vd + 1)}
+            loaded: set = player_state["loaded_chunks"]
+
+            if cx != player_state["last_chunk_x"] or cz != player_state["last_chunk_z"]:
+                self._send_update_view_position(codec, cx, cz)
+                player_state["last_chunk_x"] = cx
+                player_state["last_chunk_z"] = cz
+
+            to_load = sorted(desired - loaded)
+            if to_load:
+                codec.send_packet(PLAY_CB_CHUNK_BATCH_START, b"")
+                for key in to_load:
+                    self._send_minimal_chunk(codec, key[0], key[1])
+                    loaded.add(key)
+                codec.send_packet(
+                    PLAY_CB_CHUNK_BATCH_FINISHED,
+                    codec.write_varint(len(to_load)),
+                )
+            for key in loaded - desired:
+                self._send_unload_chunk(codec, key[0], key[1])
+                loaded.discard(key)
+
+    def _send_unload_chunk(self, codec: PacketCodec, chunk_x: int, chunk_z: int) -> None:
+        body = struct.pack(">i", chunk_z) + struct.pack(">i", chunk_x)
+        codec.send_packet(PLAY_CB_UNLOAD_CHUNK, body)
+
+    def _send_acknowledge_digging(self, codec: PacketCodec, sequence_id: int) -> None:
+        codec.send_packet(PLAY_CB_ACKNOWLEDGE_PLAYER_DIGGING, PacketCodec.write_varint(sequence_id))
+
+    def _send_block_change(self, codec: PacketCodec, x: int, y: int, z: int, block_state_id: int) -> None:
+        body = self._encode_position(x, y, z) + PacketCodec.write_varint(block_state_id)
+        codec.send_packet(PLAY_CB_BLOCK_CHANGE, body)
+
+    def _commit_world_block_change(
+        self,
+        codec: PacketCodec,
+        x: int,
+        y: int,
+        z: int,
+        new_state: int,
+        reason: str,
+        *,
+        player_state: dict | None = None,
+    ) -> None:
+        drop_prev: int | None = None
+        with self._world_lock:
+            prev = self._world.block_state_at(x, y, z)
+            self._world.set_block_state(x, y, z, new_state)
+            self._send_block_change(codec, x, y, z, new_state)
+            if self.config.log_block_updates:
+                logging.getLogger("sliteserver.block").info(
+                    "%s (%d,%d,%d) state %d -> %d",
+                    reason,
+                    x,
+                    y,
+                    z,
+                    prev,
+                    new_state,
+                )
+            rs_chunks = self._after_block_change(codec, x, y, z)
+            wd = self._world_directory()
+            for k in {(x // 16, z // 16)} | set(rs_chunks):
+                self._chunk_column_cache.pop(k, None)
+                self._spawn_chunk_persistent.pop(k, None)
+                invalidate_chunk_column_files(wd, k[0], k[1])
+            self._fluid_side_effects(codec, x, y, z, prev, new_state)
+            if reason == "dig" and prev != AIR_STATE and new_state == AIR_STATE:
+                drop_prev = prev
+        if (
+            player_state is not None
+            and drop_prev is not None
+            and self.config.block_item_drops
+        ):
+            self._spawn_block_drop_items(codec, player_state, x, y, z, drop_prev)
+
+    def _fluid_side_effects(
+        self,
+        codec: PacketCodec,
+        x: int,
+        y: int,
+        z: int,
+        prev: int,
+        new_state: int,
+    ) -> None:
+        if not self.config.fluid_flow:
+            return
+
+        def apply(ix: int, iy: int, iz: int, sid: int) -> None:
+            self._world.set_block_state(ix, iy, iz, sid)
+            self._send_block_change(codec, ix, iy, iz, sid)
+            wd = self._world_directory()
+            ck = (ix // 16, iz // 16)
+            self._chunk_column_cache.pop(ck, None)
+            self._spawn_chunk_persistent.pop(ck, None)
+            invalidate_chunk_column_files(wd, ck[0], ck[1])
+
+        if new_state == AIR_STATE:
+            refill_neighbors_after_air(
+                world=self._world,
+                apply_fn=apply,
+                x=x,
+                y=y,
+                z=z,
+                min_y=self._world_min_y,
+                max_y=self._world.max_y,
+            )
+            return
+        fk = fluid_kind(new_state)
+        if fk:
+            spread_from_cell(
+                world=self._world,
+                apply_fn=apply,
+                sx=x,
+                sy=y,
+                sz=z,
+                fluid=fk,
+                min_y=self._world_min_y,
+                max_y=self._world.max_y,
+            )
+
+    def _after_block_change(self, codec: PacketCodec, x: int, y: int, z: int) -> frozenset[tuple[int, int]]:
+        log_rs = logging.getLogger("sliteserver.redstone")
+        detail_fn = log_rs.debug if self.config.log_redstone_detail else None
+        if self.config.log_neighbor_notifies:
+            notify_block_neighbors(
+                (x, y, z),
+                logging.getLogger("sliteserver.neighbor").debug,
+                label="neighbor_notify",
+            )
+
+        def send_wire(px: int, py: int, pz: int, sid: int) -> None:
+            self._send_block_change(codec, px, py, pz, sid)
+
+        n, rs_chunks = refresh_redstone_network(self._world, (x, y, z), send_wire, detail_fn)
+        if n > 0:
+            log_rs.info("Redstone: %d dust cell(s) refreshed after change at (%d,%d,%d)", n, x, y, z)
+        return rs_chunks
+
+    @staticmethod
+    def _decode_position_packed(raw: bytes, offset: int = 0) -> tuple[int, int, int]:
+        val = struct.unpack_from(">q", raw, offset)[0]
+        x = (val >> 38) & 0x3FFFFFF
+        if x >= 1 << 25:
+            x -= 1 << 26
+        z = (val >> 12) & 0x3FFFFFF
+        if z >= 1 << 25:
+            z -= 1 << 26
+        y = val & 0xFFF
+        if y >= 1 << 11:
+            y -= 1 << 12
+        return x, y, z
+
+    def _handle_block_dig(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            status = PacketCodec.read_varint(stream)
+            pos_raw = stream.read(8)
+            if len(pos_raw) != 8:
+                return
+            face = stream.read(1)
+            if len(face) != 1:
+                return
+            sequence = PacketCodec.read_varint(stream)
+        except Exception:
+            return
+        self._send_acknowledge_digging(codec, sequence)
+        # wiki.vg: 0=start, 1=cancel, 2=finished (broken). Survival sends 2 after mining time.
+        # Creative instant-break often sends only 0 (start) and never 2 — commit when instabuild is on.
+        flags = int(player_state.get("ability_flags", 0))
+        instant_break = bool(flags & _AB_INSTANT_BREAK)
+        if status != 2 and not (status == 0 and instant_break):
+            return
+        x, y, z = self._decode_position_packed(pos_raw)
+        self._commit_world_block_change(codec, x, y, z, 0, "dig", player_state=player_state)
+
+    def _handle_block_place(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            _hand = PacketCodec.read_varint(stream)
+            pos_raw = stream.read(8)
+            if len(pos_raw) != 8:
+                return
+            direction = PacketCodec.read_varint(stream)
+            _cx = stream.read(4)
+            _cy = stream.read(4)
+            _cz = stream.read(4)
+            _inside = stream.read(1)
+            _wb = stream.read(1)
+            sequence = PacketCodec.read_varint(stream)
+        except Exception:
+            return
+
+        self._send_acknowledge_digging(codec, sequence)
+
+        rx, ry, rz = self._decode_position_packed(pos_raw)
+        if direction < 0 or direction > 5:
+            return
+        dx, dy, dz = _FACE_DELTAS[direction]
+        nx, ny, nz = rx + dx, ry + dy, rz + dz
+        if ny < self._world_min_y or ny > self._world.max_y:
+            return
+
+        with self._world_lock:
+            ref_state = self._world.block_state_at(rx, ry, rz)
+            if FlatWorld.is_chest_state(ref_state):
+                self._open_chest_window(codec, player_state, rx, ry, rz)
+                return
+
+            meta = meta_for_global_state(ref_state)
+            if meta:
+                spec = menu_spec_for_block_name(meta.name)
+                if spec:
+                    mt_id, slot_cnt, title_key = spec
+                    self._open_menu_window(
+                        codec,
+                        player_state,
+                        rx,
+                        ry,
+                        rz,
+                        mt_id,
+                        slot_cnt,
+                        title_key,
+                        meta.name,
+                    )
+                    return
+
+            use_updates = toggle_open_interaction_updates(
+                lambda ix, iy, iz: self._world.block_state_at(ix, iy, iz),
+                rx,
+                ry,
+                rz,
+            )
+            if use_updates:
+                for ux, uy, uz, new_st in use_updates:
+                    self._commit_world_block_change(
+                        codec,
+                        ux,
+                        uy,
+                        uz,
+                        new_st,
+                        "use",
+                        player_state=player_state,
+                    )
+                return
+
+            sel = int(player_state["selected_hotbar"]) % 9
+            held_id = player_state["hotbar_item_id"][sel]
+            if held_id is None:
+                return
+            item_nm = _item_registry_name(held_id)
+            if not item_nm:
+                return
+            root = Path(__file__).resolve().parents[2]
+            # Redstone dust: shape comes from neighbors (palette encoding via build_wire_state_for_cell).
+            if item_nm == "redstone":
+                place_state = build_wire_state_for_cell(self._world, nx, ny, nz, 0)
+            else:
+                place_state = resolve_placement_state_id(
+                    item_nm,
+                    player_state,
+                    direction,
+                    (rx, ry, rz),
+                    (nx, ny, nz),
+                    root,
+                )
+            if place_state is None:
+                return
+            self._commit_world_block_change(codec, nx, ny, nz, place_state, "place")
+            gm = player_state.get("gamemode")
+            if gm in ("survival", "adventure") and place_state != AIR_STATE:
+                sel = int(player_state["selected_hotbar"]) % 9
+                hid = player_state["hotbar_item_id"][sel]
+                if hid is not None:
+                    cnt = int(player_state["hotbar_item_count"][sel])
+                    if cnt <= 1:
+                        player_state["hotbar_item_id"][sel] = None
+                        player_state["hotbar_item_count"][sel] = 0
+                    else:
+                        player_state["hotbar_item_count"][sel] = cnt - 1
+                    self._send_hotbar_set_slot(codec, player_state, sel)
+
+    def _handle_set_creative_slot(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            slot_raw = stream.read(2)
+            if len(slot_raw) != 2:
+                return
+            slot = struct.unpack(">h", slot_raw)[0]
+            item_count = PacketCodec.read_varint(stream)
+            if item_count == 0:
+                item_id: int | None = None
+            else:
+                item_id = PacketCodec.read_varint(stream)
+                stream.read()
+            hb = _hotbar_index_from_creative_slot(slot)
+            if hb is None:
+                return
+            player_state["hotbar_item_id"][hb] = item_id
+            if item_id is None or item_count <= 0:
+                player_state["hotbar_item_count"][hb] = 0
+            else:
+                player_state["hotbar_item_count"][hb] = min(
+                    item_max_stack(item_id),
+                    max(1, int(item_count)),
+                )
+            self._send_hotbar_set_slot(codec, player_state, hb)
+        except Exception:
+            return
+
+    def _handle_held_item_slot(self, payload: bytes, player_state: dict) -> None:
+        try:
+            if len(payload) < 2:
+                return
+            slot = struct.unpack(">h", payload[:2])[0]
+            if 0 <= slot <= 8:
+                player_state["selected_hotbar"] = slot
+            elif 36 <= slot <= 44:
+                player_state["selected_hotbar"] = slot - 36
+        except Exception:
+            return
+
+    def _handle_use_entity(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        """Melee attacks on tracked mobs (``Use Entity``, mouse type ``ATTACK``)."""
+        try:
+            stream = io.BytesIO(payload)
+            target = PacketCodec.read_varint(stream)
+            mouse = PacketCodec.read_varint(stream)
+            if mouse == 2:
+                stream.read(12)
+            if mouse in (0, 2):
+                PacketCodec.read_varint(stream)
+            PacketCodec.read_bool(stream)
+        except Exception:
+            return
+        if player_state.get("gamemode") == "spectator":
+            return
+        if mouse != 1:
+            return
+        ents = player_state.get("_world_entities") or []
+        hit: dict | None = None
+        for ent in ents:
+            if ent.get("kind") != "mob":
+                continue
+            if int(ent["eid"]) != int(target):
+                continue
+            hit = ent
+            break
+        if hit is None:
+            return
+        px = float(player_state["x"])
+        py = float(player_state["y"])
+        pz = float(player_state["z"])
+        ex = float(hit["x"])
+        ey = float(hit["y"])
+        ez = float(hit["z"])
+        dx = ex - px
+        dy = ey - py
+        dz = ez - pz
+        if dx * dx + dy * dy + dz * dz > _ENTITY_ATTACK_REACH_SQ:
+            return
+        dmg = float(_MOB_MELEE_DAMAGE)
+        hp = float(hit.get("health", mob_default_health(str(hit.get("short_name", "pig"))))) - dmg
+        dxp = px - ex
+        dzp = pz - ez
+        yaw_rad = math.atan2(-dxp, dzp)
+        codec.send_packet(
+            PLAY_CB_HURT_ANIMATION,
+            PacketCodec.write_varint(int(hit["eid"])) + struct.pack(">f", yaw_rad),
+        )
+        if hp <= 1e-6:
+            self._spawn_mob_death_loot(codec, player_state, hit)
+            dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(int(hit["eid"]))
+            codec.send_packet(PLAY_CB_ENTITY_DESTROY, dbuf)
+            player_state["_world_entities"] = [e for e in ents if int(e.get("eid", -1)) != int(target)]
+        else:
+            hit["health"] = hp
+
+    def _open_menu_window(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        bx: int,
+        by: int,
+        bz: int,
+        menu_type_id: int,
+        container_slot_count: int,
+        title_translate_key: str,
+        block_registry_name: str,
+    ) -> None:
+        pos = (bx, by, bz)
+        if persists_container_items(block_registry_name):
+            self._world.ensure_chest_storage(pos)
+            player_state["open_chest_pos"] = pos
+        else:
+            player_state["open_chest_pos"] = None
+
+        wid = player_state["next_window_id"]
+        player_state["next_window_id"] = wid + 1
+        player_state["open_window_id"] = wid
+        player_state["open_window_slots"] = container_slot_count
+
+        title_root = Compound({"translate": String(title_translate_key)})
+        title_bytes = self._nbt_to_bytes(title_root)
+
+        body = (
+            PacketCodec.write_varint(wid)
+            + PacketCodec.write_varint(menu_type_id)
+            + title_bytes
+        )
+        codec.send_packet(PLAY_CB_OPEN_WINDOW, body)
+        self._send_container_window_items(codec, player_state, wid, container_slot_count)
+
+    def _open_chest_window(self, codec: PacketCodec, player_state: dict, bx: int, by: int, bz: int) -> None:
+        self._open_menu_window(
+            codec,
+            player_state,
+            bx,
+            by,
+            bz,
+            MENU_GENERIC_9X3,
+            27,
+            "container.chest",
+            "minecraft:chest",
+        )
+
+    def _send_container_window_items(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        window_id: int,
+        slot_count: int,
+    ) -> None:
+        st = player_state["inventory_state_id"]
+        player_state["inventory_state_id"] = st + 1
+        body = bytearray()
+        body += PacketCodec.write_varint(window_id)
+        body += PacketCodec.write_varint(st)
+        body += PacketCodec.write_varint(slot_count)
+        for _ in range(slot_count):
+            body += PacketCodec.write_varint(0)
+        body += PacketCodec.write_varint(0)
+        codec.send_packet(PLAY_CB_WINDOW_ITEMS, bytes(body))
+
+    def _handle_close_window(self, payload: bytes, player_state: dict) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            _wid = PacketCodec.read_varint(stream)
+        except Exception:
+            return
+        player_state["open_window_id"] = None
+        player_state["open_chest_pos"] = None
+        player_state["open_window_slots"] = None
+
+    def _handle_window_click(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        if player_state["open_window_id"] is None:
+            return
+        try:
+            window_id = PacketCodec.read_varint(io.BytesIO(payload))
+        except Exception:
+            return
+        if window_id != player_state["open_window_id"]:
+            return
+        slots = player_state.get("open_window_slots") or 27
+        self._send_container_window_items(codec, player_state, window_id, int(slots))
+
+    def _apply_serverbound_look(self, payload: bytes, player_state: dict) -> None:
+        if len(payload) < 9:
+            return
+        player_state["yaw"] = struct.unpack(">f", payload[0:4])[0]
+        player_state["pitch"] = struct.unpack(">f", payload[4:8])[0]
+        flags = payload[8]
+        player_state["on_ground"] = (flags & 1) != 0
+
+    def _apply_serverbound_flying(self, payload: bytes, player_state: dict) -> None:
+        if len(payload) < 1:
+            return
+        player_state["on_ground"] = (payload[0] & 1) != 0
+
+    def _send_system_chat(self, codec: PacketCodec, message: str) -> None:
+        root = Compound({"text": String(message)})
+        body = self._nbt_to_bytes(root) + PacketCodec.write_bool(False)
+        codec.send_packet(PLAY_CB_SYSTEM_CHAT, body)
+
+    def _handle_chat_command(self, codec: PacketCodec, payload: bytes, player_state: dict, player_name: str) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            command_line = PacketCodec.read_string(stream)
+        except Exception:
+            return
+        command_line = command_line.strip()
+        if command_line.startswith("/"):
+            command_line = command_line[1:]
+        self._dispatch_chat_line(codec, command_line, player_state, player_name)
+
+    def _handle_chat_command_signed(self, codec: PacketCodec, payload: bytes, player_state: dict, player_name: str) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            command_line = PacketCodec.read_string(stream)
+            PacketCodec.read_long(stream)
+            PacketCodec.read_long(stream)
+            n = PacketCodec.read_varint(stream)
+            for _ in range(n):
+                PacketCodec.read_string(stream)
+                sig = stream.read(256)
+                if len(sig) != 256:
+                    return
+            PacketCodec.read_varint(stream)
+            ack = stream.read(3)
+            if len(ack) != 3:
+                return
+        except Exception:
+            return
+        command_line = command_line.strip()
+        if command_line.startswith("/"):
+            command_line = command_line[1:]
+        self._dispatch_chat_line(codec, command_line, player_state, player_name)
+
+    def _handle_chat_message(self, codec: PacketCodec, payload: bytes, player_state: dict, player_name: str) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            message = PacketCodec.read_string(stream)
+            PacketCodec.read_long(stream)
+            PacketCodec.read_long(stream)
+            if PacketCodec.read_bool(stream):
+                sig = stream.read(256)
+                if len(sig) != 256:
+                    return
+            PacketCodec.read_varint(stream)
+            ack = stream.read(3)
+            if len(ack) != 3:
+                return
+        except Exception:
+            return
+        text = message.strip()
+        if text.startswith("/"):
+            inner = text[1:].strip()
+            self._dispatch_chat_line(codec, inner, player_state, player_name)
+        else:
+            self._send_system_chat(codec, f"<{player_name}> {text}")
+
+    def _dispatch_chat_line(self, codec: PacketCodec, line: str, player_state: dict, player_name: str) -> None:
+        commands.dispatch_command(self, codec, player_state, player_name, line)
+
+    def _maybe_send_burst_position_sync(self, codec: PacketCodec, player_state: dict) -> None:
+        """After dropping excess movement, sync authoritative position/yaw to the client (rate-limited)."""
+        now = time.time()
+        cd = max(0.05, float(self.config.movement_burst_sync_cooldown_sec))
+        last = float(player_state.get("_mv_burst_last_cb_sync", 0.0))
+        if now - last < cd:
+            return
+        player_state["_mv_burst_last_cb_sync"] = now
+        tid = int(player_state.get("teleport_id", 1)) + 1
+        player_state["teleport_id"] = tid
+        self._send_teleport(
+            codec,
+            player_state,
+            float(player_state["x"]),
+            float(player_state["y"]),
+            float(player_state["z"]),
+            tid,
+        )
+
+    def _send_teleport(self, codec: PacketCodec, player_state: dict, x: float, y: float, z: float, teleport_id: int) -> None:
+        body = bytearray()
+        body += codec.write_varint(teleport_id)
+        body += struct.pack(">d", x)
+        body += struct.pack(">d", y)
+        body += struct.pack(">d", z)
+        body += struct.pack(">d", 0.0)
+        body += struct.pack(">d", 0.0)
+        body += struct.pack(">d", 0.0)
+        body += struct.pack(">f", float(player_state["yaw"]))
+        body += struct.pack(">f", float(player_state["pitch"]))
+        body += struct.pack(">I", 0)
+        codec.send_packet(PLAY_CB_POSITION, bytes(body))
+
+    def _audit_block_entity(
+        self,
+        action: str,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        state_id: int,
+        nbt_json: object | None,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        if not self.config.record_block_entity_nbt:
+            return
+        path = self._world_directory() / self.config.block_entity_audit_file
+        log_be = logging.getLogger("sliteserver.block_entity_nbt")
+        rec: dict[str, object] = {
+            "ts": time.time(),
+            "action": action,
+            "x": x,
+            "y": y,
+            "z": z,
+            "state_id": state_id,
+            "nbt": nbt_json,
+        }
+        if extra:
+            rec.update(extra)
+        try:
+            append_audit_jsonl(path, rec)
+        except OSError as exc:
+            log_be.warning("block entity audit append failed: %s", exc)
+
+    def _cmd_blocknbt(self, codec: PacketCodec, line: str, player_state: dict) -> None:
+        """Merge JSON-shaped NBT onto block entity storage; audit to JSONL."""
+        log_be = logging.getLogger("sliteserver.block_entity_nbt")
+        raw = line.strip()
+        if not raw.startswith("/"):
+            raw = "/" + raw
+        m_clear_get = re.match(
+            r"(?i)/blocknbt\s+(clear|get)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*$",
+            raw,
+        )
+        if m_clear_get:
+            sub = m_clear_get.group(1).lower()
+            x, y, z = int(m_clear_get.group(2)), int(m_clear_get.group(3)), int(m_clear_get.group(4))
+            if y < self._world_min_y or y > self._world.max_y:
+                self._send_system_chat(codec, "Y out of world bounds")
+                return
+            with self._world_lock:
+                if sub == "clear":
+                    had = self._world.block_entity_nbt_at(x, y, z) is not None
+                    self._world.clear_block_entity_nbt(x, y, z)
+                    sid = self._world.block_state_at(x, y, z)
+                    snap = None
+                else:
+                    root = self._world.block_entity_nbt_at(x, y, z)
+                    sid = self._world.block_state_at(x, y, z)
+                    snap = nbt_tag_to_jsonable(root) if root is not None else None
+            if sub == "clear":
+                self._audit_block_entity(
+                    "clear", x, y, z, state_id=sid, nbt_json=snap, extra={"had_data": had}
+                )
+                log_be.info("block entity NBT cleared at (%d,%d,%d)", x, y, z)
+                self._send_system_chat(codec, "Cleared block entity NBT at that position.")
+                return
+            # get
+            if snap is None:
+                self._send_system_chat(codec, "No block entity NBT stored at that position.")
+                return
+            blob = json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
+            preview = blob[:277] + "..." if len(blob) > 280 else blob
+            self._send_system_chat(codec, f"Block entity NBT: {preview}")
+            self._audit_block_entity(
+                "get",
+                x,
+                y,
+                z,
+                state_id=sid,
+                nbt_json=snap,
+                extra={"preview_chars": len(blob)},
+            )
+            return
+
+        m_merge = re.match(
+            r"(?i)/blocknbt\s+merge\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(.*)$",
+            raw,
+        )
+        if not m_merge:
+            self._send_system_chat(
+                codec,
+                "Usage: /blocknbt merge <x> <y> <z> <JSON> | /blocknbt clear <x> <y> <z> | "
+                "/blocknbt get <x> <y> <z>",
+            )
+            return
+        x, y, z = int(m_merge.group(1)), int(m_merge.group(2)), int(m_merge.group(3))
+        payload = m_merge.group(4).strip()
+        if not payload:
+            self._send_system_chat(codec, "Usage: /blocknbt merge <x> <y> <z> <JSON object>")
+            return
+        if y < self._world_min_y or y > self._world.max_y:
+            self._send_system_chat(codec, "Y out of world bounds")
+            return
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            self._send_system_chat(codec, f"Invalid JSON: {exc}")
+            return
+        try:
+            merge = json_to_compound(obj)
+        except (TypeError, ValueError) as exc:
+            self._send_system_chat(codec, f"Invalid NBT mapping: {exc}")
+            return
+        with self._world_lock:
+            self._world.merge_block_entity_nbt(x, y, z, merge)
+            sid = self._world.block_state_at(x, y, z)
+            merged_root = self._world.block_entity_nbt_at(x, y, z)
+            merged_snap = nbt_tag_to_jsonable(merged_root) if merged_root is not None else None
+        self._audit_block_entity(
+            "merge",
+            x,
+            y,
+            z,
+            state_id=sid,
+            nbt_json=merged_snap,
+            extra={"merged_keys": list(merge.keys())},
+        )
+        log_be.info(
+            "merged block entity NBT at (%d,%d,%d) state_id=%s keys=%s",
+            x,
+            y,
+            z,
+            sid,
+            list(merge.keys()),
+        )
+        self._send_system_chat(codec, "Merged block entity NBT (see audit JSONL if enabled).")
+
+    def _build_chunk_data(self, chunk_x: int, chunk_z: int) -> tuple[bytes, list[int]]:
+        with self._world_lock:
+            return self._build_chunk_data_unlocked(chunk_x, chunk_z)
+
+    def _world_directory(self) -> Path:
+        root = Path(__file__).resolve().parent.parent
+        wd = Path(self.config.world_dir)
+        return wd if wd.is_absolute() else (root / wd)
+
+    def _prepare_spawn_chunks(self) -> None:
+        """Load or generate spawn columns once; payloads live under world_dir/chunks (same as runtime saves)."""
+        r = self.config.spawn_radius_chunks
+        if r is None:
+            r = max(1, self.config.view_distance)
+        world_dir = self._world_directory()
+        loaded = 0
+        generated = 0
+        span = 2 * r + 1
+        total_chunks = span * span
+        last_pct = 0
+        logging.info("Preparing spawn level: 0 %%")
+        futures = [
+            self._chunk_executor.submit(self._spawn_prepare_one, world_dir, cx, cz)
+            for cx in range(-r, r + 1)
+            for cz in range(-r, r + 1)
+        ]
+        done = 0
+        for fut in concurrent.futures.as_completed(futures):
+            row = fut.result()
+            if row[0] == "disk":
+                _, cx, cz, disk = row
+                with self._world_lock:
+                    self._spawn_chunk_persistent[(cx, cz)] = disk
+                loaded += 1
+            else:
+                _, cx, cz, raw, ws = row
+                tup = (raw, tuple(ws))
+                with self._world_lock:
+                    self._spawn_chunk_persistent[(cx, cz)] = tup
+                    key = (cx, cz)
+                    if (
+                        len(self._chunk_column_cache) >= _MAX_CHUNK_COLUMN_CACHE
+                        and key not in self._chunk_column_cache
+                    ):
+                        self._chunk_column_cache.pop(next(iter(self._chunk_column_cache)))
+                    self._chunk_column_cache[key] = tup
+                generated += 1
+            done += 1
+            pct = (100 * done) // total_chunks if total_chunks else 100
+            if pct != last_pct:
+                last_pct = pct
+                logging.info("Preparing spawn level: %d %%", pct)
+        logging.info(
+            "Spawn chunks (radius %d): %d loaded from disk, %d generated into %s",
+            r,
+            loaded,
+            generated,
+            world_dir / "chunks",
+        )
+
+    def _spawn_prepare_one(
+        self, world_dir: Path, cx: int, cz: int
+    ) -> (
+        tuple[str, int, int, tuple[bytes, tuple[int, ...]]]
+        | tuple[str, int, int, bytes, list[int]]
+    ):
+        """Load one column from disk or materialize + save (runs on chunk worker threads)."""
+        disk = load_chunk_column_from_disk(world_dir, cx, cz)
+        if disk is not None:
+            return ("disk", cx, cz, disk)
+        raw, ws = self._materialize_chunk_column_unlocked(cx, cz)
+        if self.config.persist_generated_chunks:
+            save_chunk_column(world_dir, cx, cz, raw, tuple(ws))
+        return ("gen", cx, cz, raw, ws)
+
+    def _materialize_chunk_column_unlocked(self, chunk_x: int, chunk_z: int) -> tuple[bytes, list[int]]:
+        """Encode one chunk column from world; does not consult or update chunk caches."""
+        return materialize_chunk_column(
+            self._world,
+            chunk_x,
+            chunk_z,
+            self._world_min_y,
+            self._world_height,
+            self._chunk_biome_id,
+            BIOME_NAME_TO_ID,
+        )
+
+    def _cache_pristine_column(
+        self,
+        chunk_x: int,
+        chunk_z: int,
+        chunk_data: bytes,
+        world_surface: tuple[int, ...],
+        *,
+        write_disk: bool,
+    ) -> None:
+        """LRU insert into ``_chunk_column_cache``; optionally persist under ``world_dir/chunks``."""
+        key = (chunk_x, chunk_z)
+        if self._world.overrides_affect_chunk(chunk_x, chunk_z):
+            return
+        if (
+            len(self._chunk_column_cache) >= _MAX_CHUNK_COLUMN_CACHE
+            and key not in self._chunk_column_cache
+        ):
+            self._chunk_column_cache.pop(next(iter(self._chunk_column_cache)))
+        self._chunk_column_cache[key] = (chunk_data, world_surface)
+        if write_disk and self.config.persist_generated_chunks:
+            try:
+                save_chunk_column(self._world_directory(), chunk_x, chunk_z, chunk_data, world_surface)
+            except OSError as exc:
+                logging.getLogger("sliteserver.world").warning(
+                    "Could not persist chunk column (%d,%d): %s",
+                    chunk_x,
+                    chunk_z,
+                    exc,
+                )
+
+    def _build_chunk_data_unlocked(self, chunk_x: int, chunk_z: int) -> tuple[bytes, list[int]]:
+        key = (chunk_x, chunk_z)
+        world_dir = self._world_directory()
+        if not self._world.overrides_affect_chunk(chunk_x, chunk_z):
+            hit = self._chunk_column_cache.get(key)
+            if hit is not None:
+                chunk_data, ws_t = hit
+                return chunk_data, list(ws_t)
+            hit = self._spawn_chunk_persistent.get(key)
+            if hit is not None:
+                chunk_data, ws_t = hit
+                self._cache_pristine_column(chunk_x, chunk_z, chunk_data, ws_t, write_disk=False)
+                return chunk_data, list(ws_t)
+            disk = load_chunk_column_from_disk(world_dir, chunk_x, chunk_z)
+            if disk is not None:
+                chunk_data, ws_t = disk
+                self._cache_pristine_column(chunk_x, chunk_z, chunk_data, ws_t, write_disk=False)
+                return chunk_data, list(ws_t)
+
+        raw, world_surface = self._materialize_chunk_column_unlocked(chunk_x, chunk_z)
+        if not self._world.overrides_affect_chunk(chunk_x, chunk_z):
+            self._cache_pristine_column(chunk_x, chunk_z, raw, tuple(world_surface), write_disk=True)
+        cl = getattr(self, "_four_cluster", None)
+        if cl is not None and not self._world.overrides_affect_chunk(chunk_x, chunk_z):
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                cl.submit_chunk_prefetch(chunk_x + dx, chunk_z + dz)
+        return raw, world_surface
+
+    def _validate_chunk_data(self, chunk_data: bytes, chunk_x: int, chunk_z: int) -> None:
+        if not chunk_data:
+            raise ValueError("chunkData is empty")
+        with self._world_lock:
+            rebuilt, _ = self._build_chunk_data_unlocked(chunk_x, chunk_z)
+        if chunk_data != rebuilt:
+            raise ValueError("chunkData validation mismatch")
+
+    @staticmethod
+    def _encode_bitset(longs: list[int]) -> bytes:
+        out = bytearray()
+        out += PacketCodec.write_varint(len(longs))
+        for value in longs:
+            out += struct.pack(">q", value)
+        return bytes(out)
+
+    @staticmethod
+    def _encode_position(x: int, y: int, z: int) -> bytes:
+        # 64-bit packed block pos; high bit set is valid as Java signed long.
+        u = ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
+        u &= 0xFFFFFFFFFFFFFFFF
+        s = u if u < 0x8000000000000000 else u - 0x10000000000000000
+        return struct.pack(">q", s)
+
+    def _encode_heightmaps_nbt(self, world_surface: list[int]) -> bytes:
+        # NBT root compound with MOTION_BLOCKING and WORLD_SURFACE long arrays.
+        packed = self._pack_heightmap(world_surface)
+        root = Compound(
+            {
+                "MOTION_BLOCKING": LongArray(packed),
+                "WORLD_SURFACE": LongArray(packed),
+            }
+        )
+        return self._nbt_to_bytes(root)
+
+    def _pack_heightmap(self, world_surface: list[int]) -> list[int]:
+        # For world min_y=-64, heightmaps store (highest_y + 1 - min_y) in 9 bits.
+        values = [max(0, min(511, (y + 1) - self._world_min_y)) for y in world_surface]
+        return pack_data_array(values, 9)
+
+    def _apply_serverbound_position(self, payload: bytes, player_state: dict) -> None:
+        if len(payload) < 25:
+            return
+        player_state["x"] = struct.unpack(">d", payload[0:8])[0]
+        player_state["y"] = struct.unpack(">d", payload[8:16])[0]
+        player_state["z"] = struct.unpack(">d", payload[16:24])[0]
+        player_state["on_ground"] = (payload[24] & 1) != 0
+
+    def _apply_serverbound_position_look(self, payload: bytes, player_state: dict) -> None:
+        if len(payload) < 33:
+            return
+        player_state["x"] = struct.unpack(">d", payload[0:8])[0]
+        player_state["y"] = struct.unpack(">d", payload[8:16])[0]
+        player_state["z"] = struct.unpack(">d", payload[16:24])[0]
+        player_state["yaw"] = struct.unpack(">f", payload[24:28])[0]
+        player_state["pitch"] = struct.unpack(">f", payload[28:32])[0]
+        player_state["on_ground"] = (payload[32] & 1) != 0
+
+    def _send_config_brand(self, codec: PacketCodec) -> None:
+        channel = codec.write_string("minecraft:brand")
+        value = codec.write_string("SLiteServer")
+        codec.send_packet(CONFIG_CB_PLUGIN_MESSAGE, channel + value)
+
+    def _send_known_packs(self, codec: PacketCodec) -> None:
+        # Known packs negotiation (see Registries page). Vanilla typically recognizes minecraft:core.
+        packs = [
+            ("minecraft", "core", "1.21.4"),
+        ]
+        body = bytearray()
+        body += codec.write_varint(len(packs))
+        for namespace, pack_id, version in packs:
+            body += codec.write_string(namespace)
+            body += codec.write_string(pack_id)
+            body += codec.write_string(version)
+        codec.send_packet(CONFIG_CB_KNOWN_PACKS, bytes(body))
+
+    def _send_feature_flags(self, codec: PacketCodec) -> None:
+        body = codec.write_varint(1) + codec.write_identifier("minecraft:vanilla")
+        codec.send_packet(CONFIG_CB_FEATURE_FLAGS, body)
+
+    def _send_minimal_registry_data(self, codec: PacketCodec) -> None:
+        # Registry Data: Prefixed Optional NBT per entry (wiki: Java Edition protocol / Registries).
+        # If omitted (false), data is sourced from mutually-known packs (we negotiate minecraft:core).
+        # Inline NBT only where we provide entry_nbt — biomes need full compounds on the wire.
+        self._send_registry_listing(
+            codec,
+            registry_id="minecraft:damage_type",
+            entries=[
+                "minecraft:cactus",
+                "minecraft:campfire",
+                "minecraft:cramming",
+                "minecraft:dragon_breath",
+                "minecraft:drown",
+                "minecraft:dry_out",
+                "minecraft:ender_pearl",
+                "minecraft:fall",
+                "minecraft:fly_into_wall",
+                "minecraft:freeze",
+                "minecraft:generic",
+                "minecraft:generic_kill",
+                "minecraft:hot_floor",
+                "minecraft:in_fire",
+                "minecraft:in_wall",
+                "minecraft:lava",
+                "minecraft:lightning_bolt",
+                "minecraft:magic",
+                "minecraft:on_fire",
+                "minecraft:out_of_world",
+                "minecraft:outside_border",
+                "minecraft:stalagmite",
+                "minecraft:starve",
+                "minecraft:sweet_berry_bush",
+                "minecraft:wither",
+            ],
+        )
+
+        biome_entries = list(FULL_BIOME_ENTRIES_1214)
+        if len(biome_entries) - 1 > BIOME_ID_MAX:
+            raise ValueError(
+                "Biome registry would assign IDs outside allowed range "
+                f"[{BIOME_ID_MIN}, {BIOME_ID_MAX}]"
+            )
+        self._chunk_biome_id = biome_entries.index(CHUNK_BIOME_NAME)
+        biome_nbt = {name: self._build_biome_registry_nbt(name) for name in biome_entries}
+        self._send_registry_listing(
+            codec,
+            registry_id="minecraft:worldgen/biome",
+            entries=biome_entries,
+            entry_nbt=biome_nbt,
+        )
+
+        self._send_registry_listing(
+            codec,
+            registry_id="minecraft:dimension_type",
+            entries=["minecraft:overworld"],
+        )
+
+        # Required by 1.21.4 client to avoid "Registry must be non-empty".
+        self._send_registry_listing(
+            codec,
+            registry_id="minecraft:painting_variant",
+            entries=["minecraft:kebab"],
+        )
+        self._send_registry_listing(
+            codec,
+            registry_id="minecraft:wolf_variant",
+            entries=["minecraft:pale"],
+        )
+
+        et_list = entity_type_registry_entries()
+        if et_list:
+            self._send_registry_listing(
+                codec,
+                registry_id="minecraft:entity_type",
+                entries=list(et_list),
+            )
+
+    def _send_registry_listing(
+        self,
+        codec: PacketCodec,
+        registry_id: str,
+        entries: list[str],
+        entry_nbt: dict[str, bytes] | None = None,
+    ) -> None:
+        body = bytearray()
+        body += codec.write_identifier(registry_id)
+        body += codec.write_varint(len(entries))
+        for entry_id in entries:
+            body += codec.write_identifier(entry_id)
+            if entry_nbt and entry_id in entry_nbt:
+                body += codec.write_bool(True)
+                body += entry_nbt[entry_id]
+            else:
+                body += codec.write_bool(False)
+        codec.send_packet(CONFIG_CB_REGISTRY_DATA, bytes(body))
+
+    def _build_biome_registry_nbt(self, biome_name: str) -> bytes:
+        precip = "nether" not in biome_name and biome_name not in {
+            "minecraft:the_end",
+            "minecraft:the_void",
+        }
+        has_precipitation = Byte(1 if precip else 0)
+        root = Compound(
+            {
+                "has_precipitation": has_precipitation,
+                "temperature": Float(0.8),
+                "downfall": Float(0.4 if precip else 0.0),
+                "effects": Compound(
+                    {
+                        "fog_color": Int(12638463),
+                        "water_color": Int(4159204),
+                        "water_fog_color": Int(329011),
+                        "sky_color": Int(8103167),
+                    }
+                ),
+            }
+        )
+        return self._nbt_to_bytes(root)
+
+    @staticmethod
+    def _nbt_to_bytes(root: Compound) -> bytes:
+        out = io.BytesIO()
+        File(root).write(out, byteorder="big")
+        raw = out.getvalue()
+        # nbtlib writes file-style NBT: TAG_Compound + rootNameLen(2) + payload.
+        # Network NBT for protocol packets uses unnamed root compound.
+        if len(raw) >= 3 and raw[0] == 0x0A and raw[1] == 0x00 and raw[2] == 0x00:
+            return raw[:1] + raw[3:]
+        return raw
+
+    def _send_empty_update_tags(self, codec: PacketCodec) -> None:
+        # Best-effort: send 0 registries. If the client requires tags for full vanilla,
+        # we'll expand this in later phases.
+        codec.send_packet(CONFIG_CB_UPDATE_TAGS, codec.write_varint(0))
+
+    def _drain_configuration_packets(
+        self, codec: PacketCodec, player_name: str, limit: int, timeout_s: float
+    ) -> None:
+        old_timeout = codec.sock.gettimeout()
+        codec.sock.settimeout(timeout_s)
+        for _ in range(limit):
+            try:
+                packet_id, payload = codec.recv_packet()
+            except Exception:
+                break
+            logging.info("CFG pre recv from %s: packet_id=0x%02X len=%d", player_name, packet_id, len(payload))
+            if packet_id == CONFIG_SB_KNOWN_PACKS:
+                self._log_client_known_packs(player_name, payload)
+        codec.sock.settimeout(old_timeout)
+
+    def _log_client_known_packs(self, player_name: str, payload: bytes) -> None:
+        try:
+            stream = io.BytesIO(payload)
+            count = PacketCodec.read_varint(stream)
+            packs = []
+            for _ in range(count):
+                ns = PacketCodec.read_string(stream)
+                pack_id = PacketCodec.read_string(stream)
+                version = PacketCodec.read_string(stream)
+                packs.append((ns, pack_id, version))
+            logging.info("CFG known packs from %s: %s", player_name, packs)
+        except Exception as exc:
+            logging.warning("Failed to decode known packs from %s (%s)", player_name, exc)
+
+    @staticmethod
+    def _offline_uuid(player_name: str) -> uuid.UUID:
+        raw = ("OfflinePlayer:" + player_name).encode("utf-8")
+        digest = bytearray(hashlib.md5(raw).digest())
+        digest[6] = (digest[6] & 0x0F) | 0x30
+        digest[8] = (digest[8] & 0x3F) | 0x80
+        return uuid.UUID(bytes=bytes(digest))
+
+    def dump_runtime_config(self) -> dict:
+        return asdict(self.config)
