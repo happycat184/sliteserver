@@ -293,7 +293,7 @@ def handle_setblock(
     if by < server._world_min_y or by > server._world.max_y:
         server._send_system_chat(codec, "Y out of world bounds")
         return
-    server._commit_world_block_change(codec, bx, by, bz, sid, "setblock")
+    server.apply_block_change(bx, by, bz, sid, reason="setblock")
 
 
 def handle_blocknbt(

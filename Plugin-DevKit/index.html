@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SLiteServer 插件开发套件（.slp）</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2332;
+      --text: #e7eef7;
+      --muted: #9fb0c3;
+      --accent: #5eb5ff;
+      --border: #2a3a50;
+      --code-bg: #121922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    header {
+      padding: 2.5rem 1.5rem 2rem;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(160deg, #1a2a40 0%, var(--bg) 60%);
+    }
+    header h1 { margin: 0 0 0.5rem; font-size: 1.75rem; }
+    header p { margin: 0; color: var(--muted); max-width: 52rem; }
+    nav.toc {
+      max-width: 56rem;
+      margin: 0 auto;
+      padding: 1rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      font-size: 0.9rem;
+      border-bottom: 1px solid var(--border);
+    }
+    nav.toc a { color: var(--accent); text-decoration: none; }
+    nav.toc a:hover { text-decoration: underline; }
+    main {
+      max-width: 56rem;
+      margin: 0 auto;
+      padding: 2rem 1.5rem 4rem;
+    }
+    section { margin-bottom: 2.75rem; scroll-margin-top: 1rem; }
+    h2 {
+      font-size: 1.35rem;
+      margin: 0 0 1rem;
+      padding-bottom: 0.35rem;
+      border-bottom: 1px solid var(--border);
+      color: #fff;
+    }
+    h3 { font-size: 1.1rem; margin: 1.5rem 0 0.65rem; color: #dbe7f5; }
+    p { margin: 0.65rem 0; color: var(--muted); }
+    ul { color: var(--muted); padding-left: 1.25rem; }
+    li { margin: 0.35rem 0; }
+    code, pre {
+      font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+      font-size: 0.88rem;
+    }
+    code {
+      background: var(--code-bg);
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      color: #cde7ff;
+    }
+    pre {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      color: #d4e5ff;
+      line-height: 1.45;
+    }
+    pre .kw { color: #79c0ff; }
+    pre .str { color: #a5d6ff; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+      margin: 1rem 0;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.65rem;
+      text-align: left;
+    }
+    th { background: var(--panel); color: #fff; font-weight: 600; }
+    td { color: var(--muted); }
+    .note {
+      border-left: 3px solid var(--accent);
+      padding: 0.75rem 1rem;
+      background: var(--panel);
+      border-radius: 0 8px 8px 0;
+      margin: 1rem 0;
+      color: var(--muted);
+    }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2rem 1.5rem;
+      color: var(--muted);
+      font-size: 0.85rem;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SLiteServer 插件开发套件</h1>
+    <p>
+      插件以 <code>.slp</code> 分发（实为 ZIP）。服务端从配置的目录加载全部 <code>*.slp</code>，
+      解析 <code>plugin.json</code>，将 <code>scripts/</code> 作为 Python 包导入，并从 ZIP 内读取 <code>resources/</code>。
+    </p>
+  </header>
+  <nav class="toc">
+    <a href="#layout">目录结构</a>
+    <a href="#manifest">plugin.json</a>
+    <a href="#scripts">scripts 包</a>
+    <a href="#resources">resources</a>
+    <a href="#server-config">服务端配置</a>
+    <a href="#events">事件</a>
+    <a href="#api">应用层 API</a>
+    <a href="#game-api">方块与世界 API</a>
+    <a href="#lifecycle">生命周期</a>
+    <a href="#cli">CLI 工具</a>
+    <a href="#pitfalls">注意</a>
+  </nav>
+  <main>
+    <section id="layout">
+      <h2>1. 归档目录结构</h2>
+      <p>每个 <code>.slp</code> 根目录必须包含：</p>
+      <pre>plugin.json          # 清单（入口类、版本等）
+scripts/             # Python 源码包（必填，至少一个 .py）
+  __init__.py        # 建议保留，表示包
+  main.py            # 常见入口模块（名称可自定）
+resources/           # 静态资源（ZIP 内可不存空目录；至少放一个占位文件）
+  .keep              # 例如占位，满足「存在 resources 前缀」校验</pre>
+      <div class="note">
+        打包时请保留目录前缀：<code>scripts/...</code>、<code>resources/...</code>。
+        <code>plugin-package.py</code> 会递归加入文件并排除 <code>__pycache__</code>、<code>.pyc</code>。
+      </div>
+    </section>
+
+    <section id="manifest">
+      <h2>2. plugin.json 字段</h2>
+      <table>
+        <thead>
+          <tr><th>字段</th><th>类型</th><th>说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>string</td><td>插件唯一 ID（建议与文件夹名一致）。</td></tr>
+          <tr><td><code>name</code></td><td>string</td><td>展示名称（可选）。</td></tr>
+          <tr><td><code>version</code></td><td>string</td><td>语义化版本字符串。</td></tr>
+          <tr><td><code>description</code></td><td>string</td><td>简短描述。</td></tr>
+          <tr><td><code>main</code></td><td>string</td><td><strong>必填。</strong> 入口符号，格式 <code>scripts.&lt;模块&gt;.&lt;类名&gt;</code>，例如 <code>scripts.main.DemoPlugin</code>。类必须继承 <code>sliteserver.plugins.api.Plugin</code>。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="scripts">
+      <h2>3. scripts 包与导入</h2>
+      <p>
+        运行时会把整个 <code>.slp</code> 文件路径临时加入 <code>sys.path</code>，再执行
+        <code>importlib.import_module(&quot;scripts.main&quot;)</code>（模块名由 <code>main</code> 决定）。
+        因此你可以在 <code>scripts/</code> 下添加多个模块并按常规 Python 包互相导入。
+      </p>
+      <p>入口类示例：</p>
+      <pre><span class="kw">from</span> sliteserver.plugins.api <span class="kw">import</span> Plugin, listen
+<span class="kw">from</span> sliteserver.plugins.events <span class="kw">import</span> PlayerJoinEvent
+
+<span class="kw">class</span> MyPlugin(Plugin):
+    id = <span class="str">&quot;my_plugin&quot;</span>
+    version = <span class="str">&quot;1.0.0&quot;</span>
+
+    <span class="kw">def</span> on_enable(self, manager):
+        manager.app.broadcast(<span class="str">&quot;Hello from plugin&quot;</span>)
+
+    @listen(PlayerJoinEvent)
+    <span class="kw">def</span> on_join(self, event):
+        event.player.send_message(<span class="str">&quot;Welcome.&quot;</span>)</pre>
+    </section>
+
+    <section id="resources">
+      <h2>4. resources 读取</h2>
+      <p>
+        加载成功后，实例上会绑定 <code>Plugin.pack</code>（<code>PluginPack</code>），可使用：
+      </p>
+      <ul>
+        <li><code>plugin.read_resource(&quot;text/sample.txt&quot;)</code> → <code>bytes</code></li>
+        <li><code>plugin.resource_exists(path)</code> → <code>bool</code></li>
+        <li><code>plugin.pack.path</code> → 磁盘上的 <code>.slp</code> 路径</li>
+      </ul>
+      <p>路径均相对于 ZIP 内的 <code>resources/</code> 目录。</p>
+    </section>
+
+    <section id="server-config">
+      <h2>5. server.json</h2>
+      <pre>{
+  <span class="str">&quot;enable_plugins&quot;</span>: true,
+  <span class="str">&quot;plugins_dir&quot;</span>: <span class="str">&quot;plugins&quot;</span>
+}</pre>
+      <p><code>plugins_dir</code> 相对于 <code>server.json</code> 所在目录；可为绝对路径。将该目录中所有 <code>*.slp</code> 装载。</p>
+    </section>
+
+    <section id="events">
+      <h2>6. 事件一览</h2>
+      <p>使用 <code>@listen(EventClass)</code> 注册；数值越大优先级越早执行（同类型内）。可调用 <code>event.cancel()</code> 的事件在表中标注「可取消」。</p>
+      <table>
+        <thead>
+          <tr><th>事件</th><th>说明</th><th>可取消</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>ServerStartedEvent</code></td><td>监听已绑定、生成式预生成（若启用）完成，且插件已 <code>enable_all</code> 之后。</td><td>否</td></tr>
+          <tr><td><code>ServerStoppingEvent</code></td><td><code>shutdown()</code> 开始，先于断开与刷盘。</td><td>否</td></tr>
+          <tr><td><code>PlayerJoinEvent</code></td><td>玩家进入 play（日志 “Entered play” 前后）。</td><td>否</td></tr>
+          <tr><td><code>PlayerQuitEvent</code></td><td>会话结束。</td><td>否</td></tr>
+          <tr><td><code>PlayerTickEvent</code></td><td>每模拟步（含 <code>sim_dt</code>）。</td><td>否</td></tr>
+          <tr><td><code>PlayerChatEvent</code></td><td>非 <code>/</code> 开头的聊天。</td><td>是</td></tr>
+          <tr><td><code>PlayerCommandEvent</code></td><td>去掉 <code>/</code> 后的指令行（与内置指令分发相同字符串）。</td><td>是</td></tr>
+          <tr><td><code>BlockBreakEvent</code></td><td>方块破坏提交前。</td><td>是</td></tr>
+          <tr><td><code>BlockPlaceEvent</code></td><td>方块放置提交前（邻格）。</td><td>是</td></tr>
+          <tr><td><code>PluginEnabledEvent</code> / <code>PluginDisabledEvent</code></td><td>单个插件启用、禁用钩子。</td><td>否</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="api">
+      <h2>7. 应用层 API（PluginManager）</h2>
+      <ul>
+        <li><code>manager.server</code>：<code>SLiteServer</code> 实例（高级用法）。</li>
+        <li><code>manager.app</code>：<code>ServerAPI</code> — 推荐优先使用。</li>
+      </ul>
+      <p><code>ServerAPI</code> 通用方法：</p>
+      <ul>
+        <li><code>broadcast(text)</code> — 向所有在线玩家发送系统聊天。</li>
+        <li><code>world_directory()</code> → <code>Path</code> — 世界存档目录。</li>
+        <li><code>motd</code>、<code>online_players</code> — 只读信息。</li>
+        <li><code>game</code> → <code>GameAPI</code> — 世界方块、时间、注册表解析（见下节）。</li>
+      </ul>
+      <p><code>Player.send_message(text)</code> — 对单个玩家发送系统消息。</p>
+    </section>
+
+    <section id="game-api">
+      <h2>7b. 原版风格 API（方块 / 世界 / 玩家）</h2>
+      <p>下列封装对应服务端已实现的行为（与内置 <code>/setblock</code>、<code>/tp</code>、<code>/give</code> 等一致）。未实现的原版子系统（如下界传送门路径查找、完整战斗规则）不在此列。</p>
+
+      <h3><code>manager.app.game</code>（<code>GameAPI</code>）</h3>
+      <table>
+        <thead><tr><th>成员</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>seed</code></td><td>配置中的关卡种子字符串。</td></tr>
+          <tr><td><code>world_min_y</code> / <code>world_max_y</code></td><td>建筑高度限制。</td></tr>
+          <tr><td><code>block_state(x,y,z)</code></td><td>读取全局方块状态 ID（调色板）。</td></tr>
+          <tr><td><code>surface_height(x,z)</code></td><td>地表高度（地形 + 覆盖）。</td></tr>
+          <tr><td><code>set_block(x,y,z, block, reason=...)</code></td><td>放置方块：支持状态 ID 或注册名（<code>stone</code> / <code>minecraft:stone</code>）；含持久化、红石/流体副作用，并向<strong>所有</strong>在线玩家发送区块更新。</td></tr>
+          <tr><td><code>resolve_block(...)</code> / <code>resolve_item(...)</code></td><td>名称或数字 → 调色板 / 物品网络 ID。</td></tr>
+          <tr><td><code>day_time</code>（读写）</td><td>世界时间 0–23999；写入时广播给所有玩家。</td></tr>
+          <tr><td><code>world_age</code></td><td>世界年龄刻度（只读）。</td></tr>
+        </tbody>
+      </table>
+
+      <h3><code>event.player</code>（<code>Player</code>）</h3>
+      <table>
+        <thead><tr><th>方法</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>teleport(x,y,z)</code></td><td>传送（与 <code>/tp</code> 相同，并同步区块）。</td></tr>
+          <tr><td><code>set_gamemode(mode)</code></td><td><code>survival</code> / <code>creative</code> / <code>adventure</code> / <code>spectator</code>。</td></tr>
+          <tr><td><code>give_item(item, count=1, hotbar_slot=None)</code></td><td>放入选中或指定热键栏位。</td></tr>
+          <tr><td><code>clear_inventory()</code></td><td>清空背包、盔甲、副手（类 <code>/clear</code>）。</td></tr>
+          <tr><td><code>set_health(hp)</code> / <code>kill()</code></td><td>生命值与击杀。</td></tr>
+          <tr><td><code>spawn_mob(type, x,y,z)</code></td><td>生成可跟踪实体（会话内演示用 AI）。</td></tr>
+          <tr><td><code>drop_item(item, x,y,z, count=1)</code></td><td>在坐标生成掉落物实体。</td></tr>
+          <tr><td><code>position</code> / <code>gamemode</code></td><td>只读属性。</td></tr>
+        </tbody>
+      </table>
+
+      <p>服务端还提供 <code>SLiteServer.apply_block_change</code>、<code>resolve_block_state_id</code>、<code>resolve_item_network_id</code> 等与上述等价的核心入口，供深度集成使用。</p>
+    </section>
+
+    <section id="lifecycle">
+      <h2>8. 生命周期顺序</h2>
+      <ol style="color:var(--muted); margin-left:1.25rem;">
+        <li>扫描并实例化各 <code>.slp</code>（注册到管理器）。</li>
+        <li><code>enable_all()</code>：绑定监听 → <code>on_enable(manager)</code>。</li>
+        <li>派发 <code>ServerStartedEvent</code>。</li>
+        <li>关机：<code>ServerStoppingEvent</code> → <code>disable_all()</code>（含 <code>on_disable</code>）→ 其余停服逻辑。</li>
+      </ol>
+    </section>
+
+    <section id="cli">
+      <h2>9. 命令行工具</h2>
+      <p>脚本位于服务端项目根目录（与 <code>run.py</code> 同级）：</p>
+      <h3>plugin-creater.py — 脚手架</h3>
+      <pre>python plugin-creater.py &lt;plugin_id&gt; [--dir &lt;父目录&gt;]</pre>
+      <p>生成 <code>&lt;plugin_id&gt;/plugin.json</code>、<code>scripts/</code>、<code>resources/.keep</code> 及示例 <code>scripts/main.py</code>。</p>
+      <h3>plugin-package.py — 打包</h3>
+      <pre>python plugin-package.py &lt;插件文件夹&gt; [-o 输出.slp]</pre>
+      <p>默认输出 <code>&lt;cwd&gt;/&lt;id&gt;-&lt;version&gt;.slp</code>。将生成的文件复制到服务器的 <code>plugins_dir</code> 即可。</p>
+    </section>
+
+    <section id="pitfalls">
+      <h2>10. 实现注意</h2>
+      <ul>
+        <li>多个 <code>.slp</code> 若均使用相同模块路径（如均含 <code>scripts.main</code>），Python 会按加载顺序覆盖 <code>sys.modules</code>；请在捕获入口类后再加载下一个包时依赖此行为，或自行拆分模块名以避免混淆。</li>
+        <li>插件仅在启用 <code>enable_plugins</code> 时加载；四进程模式同样在监听与预生成就绪后装载。</li>
+        <li>请勿在插件内阻塞主游戏线程过久（事件处理器同步执行）。</li>
+      </ul>
+    </section>
+  </main>
+  <footer>
+    SLiteServer Plugin DevKit · 文档随源码路径：<code>Plugin-DevKit/index.html</code>
+  </footer>
+</body>
+</html>

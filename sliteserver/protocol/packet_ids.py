@@ -90,3 +90,5 @@ PLAY_SB_CHAT_COMMAND_SIGNED = 0x06
 PLAY_SB_CHAT_MESSAGE = 0x07
 
 PLAY_CB_SYSTEM_CHAT = 0x73
+# Level / effects (protocol 769 play clientbound).
+PLAY_CB_WORLD_PARTICLES = 0x2A

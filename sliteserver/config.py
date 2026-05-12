@@ -43,6 +43,8 @@ class ServerConfig:
     world_dir: str
     # On startup, fill spawn_chunks/ for [-r..r]² around origin; join uses cache first.
     pregenerate_spawn: bool
+    # After spawn prep (if any), preload columns around each saved login position (playerdata Pos).
+    preload_saved_player_chunks: bool
     # Chunk radius from (0,0); None means use view_distance.
     spawn_radius_chunks: int | None
     # Target tick length for MSPT warnings (play game loop iteration vs processing time).
@@ -111,9 +113,20 @@ class ServerConfig:
     enable_multiprocessing: bool
     # Network | world | entity | scheduler split (see four_process_runtime).
     four_process_mode: bool
+    # When four_process_mode: run 20 Hz tick + optional chunk pipeline in a **separate scheduler process**
+    # (logger ``scheduler.main``) instead of a daemon thread on the main process.
+    scheduler_main_process: bool
+    # When True with scheduler_main_process: MAP_CHUNK sends all-air placeholders first, then real columns.
+    scheduler_chunk_placeholder_pipeline: bool
+    # Minimum / maximum chunk-encode worker processes owned by the scheduler process (default min 5).
+    scheduler_min_encode_workers: int
+    scheduler_max_encode_workers: int
     # When four_process_mode: if True, run TCP in a child process (QueueSocket IPC; can deadlock on Windows).
     # Default False: listen/accept in the main process (recommended); world+entity stay subprocesses.
     four_process_network_subprocess: bool
+    # Load ``*.slp`` ZIP packs from plugins_dir (relative to server.json parent unless absolute).
+    enable_plugins: bool
+    plugins_dir: str
 
     @classmethod
     def load(cls, path: Path) -> "ServerConfig":
@@ -146,6 +159,7 @@ class ServerConfig:
             validate_chunk_encoding=bool(data.get("validate_chunk_encoding", False)),
             world_dir=str(data.get("world_dir", "world")),
             pregenerate_spawn=bool(data.get("pregenerate_spawn", True)),
+            preload_saved_player_chunks=bool(data.get("preload_saved_player_chunks", True)),
             spawn_radius_chunks=int(sr) if sr is not None else None,
             tick_time_ms=int(data.get("tick_time_ms", 50)),
             max_game_packets_per_tick=int(data.get("max_game_packets_per_tick", 128)),
@@ -185,5 +199,11 @@ class ServerConfig:
             mob_cap_monster=int(data.get("mob_cap_monster", 28)),
             enable_multiprocessing=bool(data.get("enable_multiprocessing", False)),
             four_process_mode=bool(data.get("four_process_mode", False)),
+            scheduler_main_process=bool(data.get("scheduler_main_process", False)),
+            scheduler_chunk_placeholder_pipeline=bool(data.get("scheduler_chunk_placeholder_pipeline", False)),
+            scheduler_min_encode_workers=int(data.get("scheduler_min_encode_workers", 5)),
+            scheduler_max_encode_workers=int(data.get("scheduler_max_encode_workers", 12)),
             four_process_network_subprocess=bool(data.get("four_process_network_subprocess", False)),
+            enable_plugins=bool(data.get("enable_plugins", False)),
+            plugins_dir=str(data.get("plugins_dir", "plugins")),
         )

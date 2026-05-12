@@ -1,4 +1,4 @@
-"""Event types for the SLiteServer plugin API (见 ``docs/plugin-development.html``)."""
+"""Event types for the SLiteServer plugin API (see ``Plugin-DevKit/index.html``)."""
 
 from __future__ import annotations
 
@@ -19,16 +19,6 @@ class Event:
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-
-
-@dataclass
-class CancellableEvent(Event):
-    """Event that handlers may mark as cancelled to skip default server behaviour."""
-
-    cancelled: bool = field(default=False, repr=False)
-
-    def cancel(self) -> None:
-        self.cancelled = True
 
 
 # --- Server lifecycle ---
@@ -77,37 +67,49 @@ class PlayerTickEvent(Event):
 
 
 @dataclass
-class PlayerChatEvent(CancellableEvent):
-    """Non-slash chat message (shown as ``<name> message``). Cancel to suppress."""
+class PlayerChatEvent(Event):
+    """Non-slash chat message (shown as ``<name> message``). Call ``cancel()`` to suppress."""
 
     server: "SLiteServer"
     player: "Player"
     message: str
+    cancelled: bool = field(default=False, repr=False)
+
+    def cancel(self) -> None:
+        self.cancelled = True
 
 
 @dataclass
-class PlayerCommandEvent(CancellableEvent):
-    """Slash command line without the leading ``/`` (same string passed to the vanilla dispatcher). Cancel to skip."""
+class PlayerCommandEvent(Event):
+    """Slash command line without the leading ``/``. Call ``cancel()`` to skip vanilla dispatch."""
 
     server: "SLiteServer"
     player: "Player"
     line: str
+    cancelled: bool = field(default=False, repr=False)
+
+    def cancel(self) -> None:
+        self.cancelled = True
 
 
 @dataclass
-class BlockBreakEvent(CancellableEvent):
-    """Survival/creative block break committed (after dig acknowledgement). Cancel to skip world change."""
+class BlockBreakEvent(Event):
+    """Survival/creative block break (after dig acknowledgement). ``cancel()`` skips world change."""
 
     server: "SLiteServer"
     player: "Player"
     x: int
     y: int
     z: int
+    cancelled: bool = field(default=False, repr=False)
+
+    def cancel(self) -> None:
+        self.cancelled = True
 
 
 @dataclass
-class BlockPlaceEvent(CancellableEvent):
-    """Block placement committed at neighbour cell. Cancel to skip."""
+class BlockPlaceEvent(Event):
+    """Block placement at neighbour cell. ``cancel()`` skips placement."""
 
     server: "SLiteServer"
     player: "Player"
@@ -115,6 +117,10 @@ class BlockPlaceEvent(CancellableEvent):
     y: int
     z: int
     block_state_id: int
+    cancelled: bool = field(default=False, repr=False)
+
+    def cancel(self) -> None:
+        self.cancelled = True
 
 
 # --- Plugin lifecycle (optional hooks) ---

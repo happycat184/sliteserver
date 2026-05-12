@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     from .server import SLiteServer
 
+from .scheduler_process import scheduler_main_entry
 from .world_storage import chunk_column_exists_on_disk
 
 log = logging.getLogger("sliteserver.fourproc")
@@ -364,6 +365,9 @@ class FourProcessCluster:
         self._prefetch_pending: set[tuple[int, int]] = set()
         self._job_seq = itertools.count(1)
         self._network_subprocess = False
+        self._sched_cmd_q: Optional[multiprocessing.Queue] = None
+        self._sched_out_q: Optional[multiprocessing.Queue] = None
+        self._sched_proc: Optional[multiprocessing.Process] = None
 
     def attach_server(self, server: SLiteServer) -> None:
         self._server = server
@@ -435,6 +439,38 @@ class FourProcessCluster:
         if self._net_proc is not None:
             self._net_proc.start()
 
+        srv = self._server
+        use_sched = bool(srv is not None and getattr(srv.config, "scheduler_main_process", False))
+        if use_sched:
+            self._sched_cmd_q = self._ctx.Queue(maxsize=0)
+            self._sched_out_q = self._ctx.Queue(maxsize=0)
+            self._sched_proc = self._ctx.Process(
+                target=scheduler_main_entry,
+                args=(
+                    self._world_tick_q,
+                    self._entity_tick_q,
+                    self._shared,
+                    self._stop,
+                    self._sched_cmd_q,
+                    self._sched_out_q,
+                    int(srv._world_min_y),
+                    int(srv._world_height),
+                    int(srv._chunk_biome_id),
+                    max(1, int(getattr(srv.config, "scheduler_min_encode_workers", 5))),
+                    max(1, int(getattr(srv.config, "scheduler_max_encode_workers", 12))),
+                    str(getattr(srv.config, "log_level", "INFO")),
+                ),
+                name="sliteserver-scheduler-main",
+                # Must not be daemon: daemon processes cannot spawn chunk-encode worker children (Python 3.8+).
+                daemon=False,
+            )
+            self._sched_proc.start()
+            log.info("Scheduler process started pid=%s (logger scheduler.main)", self._sched_proc.pid)
+        else:
+            self._sched_cmd_q = None
+            self._sched_out_q = None
+            self._sched_proc = None
+
         if network_subprocess:
             self._router_thread = threading.Thread(target=self._router_loop, name="sliteserver-ipc-router", daemon=True)
             self._router_thread.start()
@@ -454,10 +490,11 @@ class FourProcessCluster:
             pass
 
         log.info(
-            "Four-process cluster up: tcp=%s world pid=%s entity pid=%s",
+            "Four-process cluster up: tcp=%s world pid=%s entity pid=%s scheduler=%s",
             ("subprocess:%s" % self._net_proc.pid) if self._net_proc is not None else "main",
             self._world_proc.pid,
             self._entity_proc.pid,
+            ("pid=%s" % self._sched_proc.pid) if self._sched_proc is not None else "thread",
         )
 
     def _router_loop(self) -> None:
@@ -539,6 +576,16 @@ class FourProcessCluster:
             except Exception:
                 pass
 
+    def submit_chunk_sync_batch(self, batch_id: int, keys: list[tuple[int, int]]) -> None:
+        """Request placeholder + real encodes for ``keys``; results arrive on ``_sched_out_q``."""
+        cq = self._sched_cmd_q
+        if cq is None or not keys:
+            return
+        try:
+            cq.put_nowait(("chunk_sync", int(batch_id), list(keys)))
+        except Exception as exc:
+            log.warning("submit_chunk_sync_batch failed: %s", exc)
+
     def submit_chunk_prefetch(self, cx: int, cz: int) -> None:
         srv = self._server
         jq = self._world_job_q
@@ -550,7 +597,7 @@ class FourProcessCluster:
         with srv._world_lock:
             if key in srv._chunk_column_cache:
                 return
-        if chunk_column_exists_on_disk(srv._world_directory(), cx, cz):
+        if chunk_column_exists_on_disk(srv.world_directory(), cx, cz):
             return
         with self._prefetch_lock:
             if key in self._prefetch_pending:
@@ -582,6 +629,21 @@ class FourProcessCluster:
             return
         self._gone = True
         self._stop.set()
+        cq = self._sched_cmd_q
+        if cq is not None:
+            try:
+                cq.put_nowait(("shutdown",))
+            except Exception:
+                pass
+        sp = self._sched_proc
+        if sp is not None:
+            sp.join(timeout=6.0)
+            if sp.is_alive():
+                sp.terminate()
+                sp.join(timeout=2.0)
+            self._sched_proc = None
+        self._sched_cmd_q = None
+        self._sched_out_q = None
         tt = self._tick_thread
         if tt is not None:
             tt.join(timeout=6.0)
@@ -659,9 +721,16 @@ def run_four_process_server(server: SLiteServer) -> None:
 
     setattr(server, "_four_cluster", cluster)
 
-    sched_thread = threading.Thread(target=cluster.tick_scheduler_loop, name="sliteserver-20hz", daemon=True)
-    cluster._tick_thread = sched_thread
-    sched_thread.start()
+    if not bool(getattr(server.config, "scheduler_main_process", False)):
+        sched_thread = threading.Thread(
+            target=cluster.tick_scheduler_loop, name="sliteserver-20hz", daemon=True
+        )
+        cluster._tick_thread = sched_thread
+        sched_thread.start()
+    else:
+        cluster._tick_thread = None
+
+    server._ensure_scheduler_chunk_out_drainer()
 
     try:
         if not use_net_sub:
@@ -679,10 +748,32 @@ def run_four_process_server(server: SLiteServer) -> None:
                 )
                 if server.config.pregenerate_spawn:
                     server._prepare_spawn_chunks()
+                if server.config.preload_saved_player_chunks:
+                    server._preload_saved_player_vicinity_chunks()
+                if server.plugin_manager is not None:
+                    from sliteserver.plugins.events import ServerStartedEvent
+                    from sliteserver.plugins.slp_loader import load_slp_plugins
+
+                    n = load_slp_plugins(server.plugin_manager, server.plugins_directory())
+                    if n:
+                        log.info("Four-process: registered %d plugin pack(s)", n)
+                    server.plugin_manager.enable_all()
+                    server.plugin_manager.dispatch(ServerStartedEvent(server=server))
                 server._tcp_accept_loop()
         else:
             if server.config.pregenerate_spawn:
                 server._prepare_spawn_chunks()
+            if server.config.preload_saved_player_chunks:
+                server._preload_saved_player_vicinity_chunks()
+            if server.plugin_manager is not None:
+                from sliteserver.plugins.events import ServerStartedEvent
+                from sliteserver.plugins.slp_loader import load_slp_plugins
+
+                n = load_slp_plugins(server.plugin_manager, server.plugins_directory())
+                if n:
+                    log.info("Four-process: registered %d plugin pack(s)", n)
+                server.plugin_manager.enable_all()
+                server.plugin_manager.dispatch(ServerStartedEvent(server=server))
             while not server._stop_event.is_set():
                 time.sleep(0.5)
     finally:

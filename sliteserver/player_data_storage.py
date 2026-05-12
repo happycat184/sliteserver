@@ -270,6 +270,26 @@ def load_player_dat(world_dir: Path, uid: uuid.UUID) -> dict[str, Any] | None:
         return None
 
 
+def list_saved_player_positions(world_dir: Path) -> list[tuple[float, float, float]]:
+    """Scan ``playerdata/*.dat`` for ``Pos`` entries (startup chunk warmup)."""
+    pd = world_dir / "playerdata"
+    if not pd.is_dir():
+        return []
+    out: list[tuple[float, float, float]] = []
+    for path in sorted(pd.glob("*.dat")):
+        try:
+            uid = uuid.UUID(path.stem)
+        except ValueError:
+            continue
+        data = load_player_dat(world_dir, uid)
+        if not data:
+            continue
+        if "x" not in data or "z" not in data:
+            continue
+        out.append((float(data["x"]), float(data.get("y", 64.0)), float(data["z"])))
+    return out
+
+
 def save_player_dat(world_dir: Path, player_state: dict[str, Any]) -> None:
     """Write gzip+NBT for ``player_state`` (expects ``player_uuid`` key)."""
     uid = player_state.get("player_uuid")

@@ -190,3 +190,37 @@ def materialize_chunk_column(
         out += encode_paletted_container(indices, palette, min_bits_per_entry=4)
         out += encode_paletted_container(biome_indices, biome_palette, min_bits_per_entry=1)
     return bytes(out), world_surface
+
+
+def materialize_air_placeholder_chunk_column(
+    chunk_x: int,
+    chunk_z: int,
+    world_min_y: int,
+    world_height: int,
+    chunk_biome_id: int,
+    biome_name_to_id: dict[str, int],
+) -> tuple[bytes, list[int]]:
+    """All-air column + flat surface heightmap — valid ``chunkData`` for a MAP_CHUNK placeholder."""
+    sections = world_height // 16
+    assert_biome_id_range([chunk_biome_id])
+    deep_dark_id = biome_name_to_id.get("minecraft:deep_dark", chunk_biome_id)
+    world_surface = [world_min_y] * 256
+    out = bytearray()
+    for section_index in range(sections):
+        section_y = world_min_y + section_index * 16
+        block_values = [0] * 4096
+        palette, indices = build_palette_and_indices(block_values)
+        biome_values: list[int] = []
+        for by in range(4):
+            sample_y = section_y + by * 4
+            for _bz_i in range(4):
+                for _bx_i in range(4):
+                    if sample_y < 0:
+                        biome_values.append(deep_dark_id)
+                    else:
+                        biome_values.append(chunk_biome_id)
+        biome_palette, biome_indices = build_palette_and_indices(biome_values)
+        out += struct.pack(">h", 0)
+        out += encode_paletted_container(indices, palette, min_bits_per_entry=4)
+        out += encode_paletted_container(biome_indices, biome_palette, min_bits_per_entry=1)
+    return bytes(out), world_surface

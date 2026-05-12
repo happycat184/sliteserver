@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -38,7 +39,7 @@ from .menu_registry import (
 from .fluids import fluid_kind, refill_neighbors_after_air, spread_from_cell
 from .redstone import build_wire_state_for_cell
 from .entity_registry import entity_type_registry_entries
-from .player_data_storage import load_player_dat, save_player_dat
+from .player_data_storage import list_saved_player_positions, load_player_dat, save_player_dat
 from .world_storage import (
     block_overrides_path,
     invalidate_chunk_column_files,
@@ -50,6 +51,20 @@ from .world_storage import (
 from .declare_commands import build_declare_commands
 from .mc_resources import mc_data_dir
 from .recipe_sync import login_recipe_sync_packets
+from .plugins.api import player_from_state
+from .plugins.events import (
+    BlockBreakEvent,
+    BlockPlaceEvent,
+    PlayerChatEvent,
+    PlayerCommandEvent,
+    PlayerJoinEvent,
+    PlayerQuitEvent,
+    PlayerTickEvent,
+    ServerStartedEvent,
+    ServerStoppingEvent,
+)
+from .plugins.manager import PluginManager
+from .plugins.slp_loader import load_slp_plugins
 from .inventory_slots import (
     PLAYER_INV_ARMOR_BOOTS,
     PLAYER_INV_ARMOR_CHEST,
@@ -109,6 +124,7 @@ from .protocol.packet_ids import (
     PLAY_CB_UPDATE_HEALTH,
     PLAY_CB_UPDATE_VIEW_DISTANCE,
     PLAY_CB_UPDATE_VIEW_POSITION,
+    PLAY_CB_WORLD_PARTICLES,
     PLAY_SB_KEEP_ALIVE,
     PLAY_SB_CHUNK_BATCH_RECEIVED,
     PLAY_SB_BLOCK_DIG,
@@ -152,6 +168,14 @@ from .world import (
     AIR_STATE,
     FlatWorld,
     GRASS_BLOCK_STATE,
+)
+from .world_physics import (
+    explosion_drop_rng,
+    is_explosion_proof,
+    is_gravity_block,
+    is_tnt_block,
+    iter_sphere_blocks,
+    lowest_unsupported_gravity,
 )
 
 logging.basicConfig(
@@ -462,7 +486,7 @@ class SLiteServer:
         # Spawn-area columns preloaded at startup (disk or generated); kept out of LRU eviction.
         # Other columns persist under world_dir/chunks and load via disk on cache miss.
         self._spawn_chunk_persistent: dict[tuple[int, int], tuple[bytes, tuple[int, ...]]] = {}
-        # Chunk columns needing ``chunks/*.bin`` rewrite (failed incremental save or not yet flushed).
+        # Chunk columns edited since startup — rewritten or invalidated on graceful shutdown only.
         self._dirty_chunk_columns: set[tuple[int, int]] = set()
         self._chunk_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=_CHUNK_WORKER_THREADS,
@@ -483,6 +507,17 @@ class SLiteServer:
         # Play-phase ``player_state`` dicts (for SIGINT shutdown flush before sockets tear down).
         self._active_play_states: list[dict] = []
         self._active_play_lock = threading.Lock()
+        self.plugin_manager: PluginManager | None = (
+            PluginManager(self) if config.enable_plugins else None
+        )
+        # MAP_CHUNK suffix: sky/block masks + full sky arrays (identical for every column at fixed world height).
+        self._map_chunk_light_tail_cache: bytes | None = None
+        # Global falling_block entities (avoid colliding with per-player mob eid counters).
+        self._falling_block_entities: list[dict] = []
+        self._next_falling_entity_id = itertools.count(10_000_000)
+        self._sched_batch_seq = itertools.count(1)
+        self._sched_pending_batches: dict[int, tuple[PacketCodec, dict, int]] = {}
+        self._sched_chunk_drainer_started = False
 
     @classmethod
     def from_default_config(cls) -> "SLiteServer":
@@ -512,6 +547,15 @@ class SLiteServer:
                 self._mp_runtime.start()
             if self.config.pregenerate_spawn:
                 self._prepare_spawn_chunks()
+            if self.config.preload_saved_player_chunks:
+                self._preload_saved_player_vicinity_chunks()
+
+            if self.plugin_manager is not None:
+                n = load_slp_plugins(self.plugin_manager, self.plugins_directory())
+                if n:
+                    logging.info("Registered %d plugin pack(s)", n)
+                self.plugin_manager.enable_all()
+                self.plugin_manager.dispatch(ServerStartedEvent(server=self))
 
             self._tcp_accept_loop()
 
@@ -544,6 +588,13 @@ class SLiteServer:
                 h.flush()
         except Exception:
             pass
+
+        pm = self.plugin_manager
+        if pm is not None:
+            try:
+                pm.dispatch(ServerStoppingEvent(server=self))
+            finally:
+                pm.disable_all()
 
         self._stop_event.set()
 
@@ -587,27 +638,68 @@ class SLiteServer:
             self._shutdown_complete = True
 
     def _flush_world_buffers_on_shutdown(self) -> None:
-        """Write overrides + players; chunk ``*.bin`` only for columns still dirty (not fully persisted live)."""
+        """Write overrides + players; flush dirty chunk columns (or drop stale bins) in one pass."""
         log = logging.getLogger("sliteserver.shutdown")
-        wd = self._world_directory()
+
+        def _shutdown_progress(label: str, cur: int, total: int, *, bucket_pct: int = 5) -> None:
+            """Print + log at ~bucket_pct%% steps (always first and last item)."""
+            if total <= 0:
+                return
+            pct = (100 * cur) // total
+            bucket = pct // bucket_pct
+            prev_pct = (100 * (cur - 1)) // total if cur > 1 else -1
+            prev_bucket = prev_pct // bucket_pct if cur > 1 else -1
+            if cur == total or cur == 1 or bucket != prev_bucket:
+                line = f"  {label}: {cur}/{total} ({pct}%)"
+                print(line, flush=True)
+                log.info(line)
+
+        wd = self.world_directory()
         with self._active_play_lock:
             players = list(self._active_play_states)
-        for ps in players:
-            if self.config.persist_player_data:
-                try:
-                    save_player_dat(wd, ps)
-                except Exception as exc:
-                    log.warning("Shutdown: player dat save failed: %s", exc)
+
+        print("Saving world data...", flush=True)
+        log.info("Shutdown: saving world data...")
+
+        save_players = [ps for ps in players if self.config.persist_player_data]
+        n_players_saved = 0
+        if not self.config.persist_player_data:
+            sk = "  Player data: skipped (persist_player_data=false)"
+            print(sk, flush=True)
+            log.info(sk.strip())
+        elif not save_players:
+            sk = "  Player data: 0/0 (no online players)"
+            print(sk, flush=True)
+            log.info(sk.strip())
+        for i, ps in enumerate(save_players, start=1):
+            try:
+                save_player_dat(wd, ps)
+                n_players_saved += 1
+            except Exception as exc:
+                log.warning("Shutdown: player dat save failed: %s", exc)
+            _shutdown_progress("Player data", i, len(save_players))
+
         n_chunks = 0
+        n_invalidated = 0
         with self._world_lock:
             ov = self._world.export_block_overrides()
             try:
                 save_block_overrides(wd, ov, fsync=True)
             except OSError as exc:
                 log.warning("Shutdown: block overrides save failed: %s", exc)
+            po = f"  Block overrides: {len(ov)} entries"
+            print(po, flush=True)
+            log.info(po.strip())
+
+            pending = sorted(self._dirty_chunk_columns)
+            phase_chunk = "Chunk columns (write)" if self.config.persist_generated_chunks else "Chunk columns (invalidate)"
+            if not pending:
+                empty_chunks = "  Chunk columns: 0/0 (nothing dirty)"
+                print(empty_chunks, flush=True)
+                log.info(empty_chunks.strip())
             if self.config.persist_generated_chunks:
-                pending = sorted(self._dirty_chunk_columns)
-                for cx, cz in pending:
+                total_ch = len(pending)
+                for i, (cx, cz) in enumerate(pending, start=1):
                     try:
                         raw, ws = self._materialize_chunk_column_unlocked(cx, cz)
                         save_chunk_column(wd, cx, cz, raw, tuple(ws), fsync=True)
@@ -615,11 +707,29 @@ class SLiteServer:
                         n_chunks += 1
                     except Exception as exc:
                         log.warning("Shutdown: chunk (%d,%d) save failed: %s", cx, cz, exc)
+                    _shutdown_progress(phase_chunk, i, total_ch)
+            else:
+                total_ch = len(pending)
+                for i, (cx, cz) in enumerate(pending, start=1):
+                    try:
+                        invalidate_chunk_column_files(wd, cx, cz)
+                        self._dirty_chunk_columns.discard((cx, cz))
+                        n_invalidated += 1
+                    except OSError as exc:
+                        log.warning("Shutdown: invalidate chunk (%d,%d) failed: %s", cx, cz, exc)
+                    _shutdown_progress(phase_chunk, i, total_ch)
+
+        done = "World save complete."
+        print(done, flush=True)
+        log.info(done)
         log.info(
-            "Shutdown flush: block overrides=%d entries, dirty chunk columns written=%d, online snapshots=%d",
+            "Shutdown flush: block overrides=%d entries, chunk columns written=%d, "
+            "chunk columns invalidated=%d, online snapshots=%d, playerdata files=%d",
             len(ov),
             n_chunks,
+            n_invalidated,
             len(players),
+            n_players_saved,
         )
 
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
@@ -957,7 +1067,7 @@ class SLiteServer:
                         elif packet_id == PLAY_SB_FLYING:
                             self._apply_serverbound_flying(payload, player_state)
                         elif packet_id == PLAY_SB_TELEPORT_CONFIRM:
-                            pass
+                            self._handle_teleport_confirm(payload, player_state)
                         elif packet_id == PLAY_SB_ABILITIES:
                             self._handle_serverbound_abilities(codec, payload, player_state)
                         elif packet_id == PLAY_SB_PLAYER_INPUT:
@@ -1033,6 +1143,14 @@ class SLiteServer:
                 sim_dt = min(1.0, now_sim - last_sim)
                 player_state["_last_sim_time"] = now_sim
             self._world_sim_tick(codec, player_state, sim_dt)
+            if self.plugin_manager is not None:
+                self.plugin_manager.dispatch(
+                    PlayerTickEvent(
+                        server=self,
+                        player=self._plugin_player(player_name, player_state),
+                        sim_dt=sim_dt,
+                    )
+                )
 
     def _apply_loaded_player_state(self, player_state: dict, loaded: dict) -> None:
         """Overlay keys from ``player_data_storage.load_player_dat`` onto fresh defaults."""
@@ -1087,6 +1205,7 @@ class SLiteServer:
         if "offhand_item_id" in loaded:
             player_state["offhand_item_id"] = loaded.get("offhand_item_id")
             player_state["offhand_item_count"] = int(loaded.get("offhand_item_count", 0))
+        player_state.setdefault("_chunks_real_ready", set())
 
     def _handle_play_phase3_minimal(
         self, codec: PacketCodec, player_name: str, player_uuid: uuid.UUID
@@ -1149,19 +1268,24 @@ class SLiteServer:
             "_pq_seq": itertools.count(),
             "_chunk_sync_deferred": False,
             "player_uuid": player_uuid,
+            "player_name": player_name,
+            # Chunk columns for which this client has received real MAP_CHUNK (placeholder pipeline only).
+            "_chunks_real_ready": set(),
         }
 
         saved: dict | None = None
         if self.config.persist_player_data:
-            saved = load_player_dat(self._world_directory(), player_uuid)
+            saved = load_player_dat(self.world_directory(), player_uuid)
         if saved:
             self._apply_loaded_player_state(player_state, saved)
 
         self._send_play_login(codec, player_state)
-        self._send_start_waiting_chunks_event(codec)
-        self._send_spawn_position(codec, 0, self._world.height_at(0, 0), 0)
-        join_cx = int(math.floor(float(player_state["x"]))) // 16
-        join_cz = int(math.floor(float(player_state["z"]))) // 16
+        bx = int(math.floor(float(player_state["x"])))
+        by = int(math.floor(float(player_state["y"])))
+        bz = int(math.floor(float(player_state["z"])))
+        self._send_spawn_position(codec, bx, by, bz)
+        join_cx = bx // 16
+        join_cz = bz // 16
         self._send_update_view_position(codec, join_cx, join_cz)
         self._send_update_view_distance(codec, vd)
         self._send_update_time(
@@ -1171,6 +1295,7 @@ class SLiteServer:
         )
         self._send_initial_position(
             codec,
+            player_state,
             float(player_state["x"]),
             float(player_state["y"]),
             float(player_state["z"]),
@@ -1179,19 +1304,13 @@ class SLiteServer:
         )
         self._send_player_abilities(codec, player_state)
         self._send_health_and_experience(codec, player_state)
-        self._sync_player_inventory_full(codec, player_state)
-        self._send_declare_commands(codec)
-        if self.config.sync_recipes:
-            for pid, payload in login_recipe_sync_packets():
-                codec.send_packet(pid, payload)
-        if self.config.demo_spawn_entity:
-            self._spawn_demo_entities(codec, player_state)
 
         # Avoid handshake/login timeout while idle in play; recv blocks until client sends data.
         codec.sock.settimeout(None)
 
         send_lock = threading.Lock()
         play_codec = _LockedSendCodec(codec, send_lock)
+        player_state["_codec"] = play_codec
         # Fast queue bounded so ping/KA drain without backlog; gameplay uses PriorityQueue
         # (movement before block dig/place before inventory/misc; chunk sync deferred until backlog drains).
         inbound_fast: queue.Queue = queue.Queue(4096)
@@ -1219,6 +1338,32 @@ class SLiteServer:
         chat_thread.start()
         fast_thread.start()
         recv_thread.start()
+
+        # Client shows "loading terrain" after START_WAITING_FOR_CHUNKS; if we send inventory/recipes
+        # first, the chunk bootstrap thread had not even started yet, so no MAP_CHUNK for a long time.
+        self._send_start_waiting_chunks_event(play_codec)
+        if self._enable_chunk_packet:
+
+            def bootstrap_initial_chunks() -> None:
+                try:
+                    self._sync_player_chunks(play_codec, player_state)
+                except Exception as exc:
+                    logging.exception("Initial chunk sync failed for %s: %s", player_name, exc)
+
+            threading.Thread(
+                target=bootstrap_initial_chunks,
+                name=f"chunks-{player_name}",
+                daemon=True,
+            ).start()
+
+        self._sync_player_inventory_full(play_codec, player_state)
+        self._send_declare_commands(play_codec)
+        if self.config.sync_recipes:
+            for pid, payload in login_recipe_sync_packets():
+                play_codec.send_packet(pid, payload)
+        if self.config.demo_spawn_entity:
+            self._spawn_demo_entities(play_codec, player_state)
+
         try:
             with self._active_play_lock:
                 self._active_play_states.append(player_state)
@@ -1227,29 +1372,32 @@ class SLiteServer:
                 self._online_players = self._play_sessions
             if self._mp_runtime is not None:
                 self._mp_runtime.set_players(self._play_sessions)
-            # Do not block the play main loop on the first chunk batch (can be 100+ packets / seconds
-            # of CPU). Otherwise keep-alive and all other inbound processing wait and logs appear "late".
-            if self._enable_chunk_packet:
-
-                def bootstrap_initial_chunks() -> None:
-                    try:
-                        self._sync_player_chunks(play_codec, player_state)
-                    except Exception as exc:
-                        logging.exception("Initial chunk sync failed for %s: %s", player_name, exc)
-
-                threading.Thread(
-                    target=bootstrap_initial_chunks,
-                    name=f"chunks-{player_name}",
-                    daemon=True,
-                ).start()
             logging.info("Entered play for %s (view_distance=%s)", player_name, vd)
+            if self.plugin_manager is not None:
+                self.plugin_manager.dispatch(
+                    PlayerJoinEvent(
+                        server=self,
+                        player=self._plugin_player(player_name, player_state),
+                    )
+                )
             self._play_game_loop(play_codec, player_name, player_state, inbound_priority, stop_recv)
         finally:
+            if self.plugin_manager is not None:
+                try:
+                    self.plugin_manager.dispatch(
+                        PlayerQuitEvent(
+                            server=self,
+                            player=self._plugin_player(player_name, player_state),
+                        )
+                    )
+                except Exception:
+                    logging.getLogger("sliteserver.plugins").exception("PlayerQuitEvent dispatch failed")
             with self._active_play_lock:
                 try:
                     self._active_play_states.remove(player_state)
                 except ValueError:
                     pass
+            self._sched_drop_pending_for_player(player_state)
             with self._play_sessions_lock:
                 self._play_sessions -= 1
                 self._online_players = self._play_sessions
@@ -1265,7 +1413,7 @@ class SLiteServer:
             recv_thread.join(timeout=5.0)
             if self.config.persist_player_data:
                 try:
-                    save_player_dat(self._world_directory(), player_state)
+                    save_player_dat(self.world_directory(), player_state)
                 except Exception as exc:
                     logging.getLogger("sliteserver.playerdata").warning(
                         "Persist player failed for %s: %s", player_name, exc
@@ -1305,14 +1453,17 @@ class SLiteServer:
     def _send_initial_position(
         self,
         codec: PacketCodec,
+        player_state: dict,
         x: float,
         y: float,
         z: float,
         yaw: float = 0.0,
         pitch: float = 0.0,
     ) -> None:
+        tid = int(player_state.get("teleport_id", 1))
+        player_state["_teleport_pending_id"] = tid
         body = bytearray()
-        body += codec.write_varint(1)  # teleportId
+        body += codec.write_varint(tid)
         body += struct.pack(">d", x)  # x
         body += struct.pack(">d", y)  # y
         body += struct.pack(">d", z)  # z
@@ -1323,6 +1474,18 @@ class SLiteServer:
         body += struct.pack(">f", pitch)
         body += struct.pack(">I", 0)  # flags bitset
         codec.send_packet(PLAY_CB_POSITION, bytes(body))
+        player_state["teleport_id"] = tid + 1
+
+    def _handle_teleport_confirm(self, payload: bytes, player_state: dict) -> None:
+        """Clear teleport gate so client movement packets cannot overwrite position before sync."""
+        try:
+            stream = io.BytesIO(payload)
+            tid = PacketCodec.read_varint(stream)
+        except Exception:
+            return
+        pending = player_state.get("_teleport_pending_id")
+        if pending is not None and int(tid) == int(pending):
+            player_state["_teleport_pending_id"] = None
 
     def _send_player_abilities(self, codec: PacketCodec, player_state: dict) -> None:
         """Clientbound Player Abilities: flags i8, flyingSpeed f32, walkingSpeed f32 (protocol 769)."""
@@ -1835,9 +1998,16 @@ class SLiteServer:
         """World clock, natural spawning, mob AI, hunger / exhaustion."""
         if dt <= 0:
             return
+        if self._sched_placeholder_chunk_pipeline_active():
+            if not self._chunk_column_ready_for_serverbound_move(
+                player_state, float(player_state["x"]), float(player_state["z"])
+            ):
+                self._maybe_send_chunk_gate_position_resync(player_state)
         self._advance_world_clock()
+        self._maybe_tick_falling_blocks(codec, player_state, dt)
         self._maybe_push_daylight(codec)
         self._natural_mob_spawn_tick(codec, player_state, dt)
+        self._tick_physics_entities(codec, player_state, dt)
         self._tick_mob_entities(codec, player_state, dt)
         self._pickup_nearby_item_entities(codec, player_state)
         if not self.config.survival_mechanics:
@@ -1918,6 +2088,132 @@ class SLiteServer:
     def _send_update_view_distance(self, codec: PacketCodec, view_distance: int) -> None:
         codec.send_packet(PLAY_CB_UPDATE_VIEW_DISTANCE, codec.write_varint(view_distance))
 
+    def _sched_drop_pending_for_player(self, player_state: dict) -> None:
+        """Forget in-flight scheduler chunk batches for a disconnecting session."""
+        pend = getattr(self, "_sched_pending_batches", None)
+        if not pend:
+            return
+        drop = [bid for bid, (_, ps, _) in pend.items() if ps is player_state]
+        for bid in drop:
+            pend.pop(bid, None)
+
+    def _ensure_scheduler_chunk_out_drainer(self) -> None:
+        if getattr(self, "_sched_chunk_drainer_started", False):
+            return
+        cl = getattr(self, "_four_cluster", None)
+        if cl is None or getattr(cl, "_sched_out_q", None) is None:
+            return
+        self._sched_chunk_drainer_started = True
+        t = threading.Thread(
+            target=self._scheduler_chunk_out_drainer_loop,
+            name="sliteserver-sched-chunk-out",
+            daemon=True,
+        )
+        t.start()
+        self._sched_chunk_drainer_thread = t
+
+    def _scheduler_chunk_out_drainer_loop(self) -> None:
+        """Apply MAP_CHUNK batches produced by the scheduler process (placeholder then real)."""
+        slog = logging.getLogger("sliteserver.sched_out")
+        while not self._stop_event.is_set():
+            cl = getattr(self, "_four_cluster", None)
+            oq = getattr(cl, "_sched_out_q", None) if cl is not None else None
+            if oq is None:
+                time.sleep(0.2)
+                continue
+            try:
+                msg = oq.get(timeout=0.25)
+            except (queue.Empty, EOFError, OSError):
+                continue
+            if not isinstance(msg, tuple) or not msg:
+                continue
+            kind = msg[0]
+            if kind == "ph" and len(msg) >= 6:
+                _, batch_id, cx, cz, raw, ws = msg
+                row = self._sched_pending_batches.get(int(batch_id))
+                if row is None:
+                    continue
+                codec, ps, _n = row
+                lock = ps.get("_session_lock")
+                try:
+                    wire = self._compose_map_chunk_wire(codec, int(cx), int(cz), bytes(raw), list(ws))
+                    if lock is not None:
+                        with lock:
+                            codec.send_packet(PLAY_CB_MAP_CHUNK, wire)
+                    else:
+                        codec.send_packet(PLAY_CB_MAP_CHUNK, wire)
+                except OSError as exc:
+                    slog.debug("ph MAP_CHUNK send failed: %s", exc)
+            elif kind == "ph_batch_done" and len(msg) >= 3:
+                _, batch_id, n = msg
+                row = self._sched_pending_batches.get(int(batch_id))
+                if row is None:
+                    continue
+                codec, ps, _n2 = row
+                lock = ps.get("_session_lock")
+                try:
+                    if lock is not None:
+                        with lock:
+                            codec.send_packet(PLAY_CB_CHUNK_BATCH_FINISHED, codec.write_varint(int(n)))
+                            codec.send_packet(PLAY_CB_CHUNK_BATCH_START, b"")
+                    else:
+                        codec.send_packet(PLAY_CB_CHUNK_BATCH_FINISHED, codec.write_varint(int(n)))
+                        codec.send_packet(PLAY_CB_CHUNK_BATCH_START, b"")
+                except OSError as exc:
+                    slog.debug("ph batch end send failed: %s", exc)
+            elif kind == "real" and len(msg) >= 6:
+                _, batch_id, cx, cz, raw, ws = msg
+                row = self._sched_pending_batches.get(int(batch_id))
+                if row is None:
+                    continue
+                codec, ps, _n = row
+                lock = ps.get("_session_lock")
+                try:
+                    with self._world_lock:
+                        if not self._world.overrides_affect_chunk(int(cx), int(cz)):
+                            self._cache_pristine_column(
+                                int(cx), int(cz), bytes(raw), tuple(int(x) for x in ws), write_disk=True
+                            )
+                    wire = self._compose_map_chunk_wire(codec, int(cx), int(cz), bytes(raw), list(ws))
+                    if lock is not None:
+                        with lock:
+                            codec.send_packet(PLAY_CB_MAP_CHUNK, wire)
+                            ps.setdefault("_chunks_real_ready", set()).add((int(cx), int(cz)))
+                    else:
+                        codec.send_packet(PLAY_CB_MAP_CHUNK, wire)
+                        ps.setdefault("_chunks_real_ready", set()).add((int(cx), int(cz)))
+                except OSError as exc:
+                    slog.debug("real MAP_CHUNK send failed: %s", exc)
+            elif kind == "real_batch_done" and len(msg) >= 3:
+                _, batch_id, n = msg
+                bid = int(batch_id)
+                row = self._sched_pending_batches.pop(bid, None)
+                if row is None:
+                    continue
+                codec, ps, _n2 = row
+                lock = ps.get("_session_lock")
+                try:
+                    if lock is not None:
+                        with lock:
+                            codec.send_packet(PLAY_CB_CHUNK_BATCH_FINISHED, codec.write_varint(int(n)))
+                    else:
+                        codec.send_packet(PLAY_CB_CHUNK_BATCH_FINISHED, codec.write_varint(int(n)))
+                except OSError as exc:
+                    slog.debug("real batch end send failed: %s", exc)
+
+    def _compose_map_chunk_wire(
+        self, codec: PacketCodec, chunk_x: int, chunk_z: int, chunk_data: bytes, world_surface: list[int]
+    ) -> bytes:
+        """Single MAP_CHUNK payload (chunk X/Z + heightmaps + chunkData + empty block entities + light tail)."""
+        body = bytearray()
+        body += struct.pack(">ii", chunk_x, chunk_z)
+        body += self._encode_heightmaps_nbt(world_surface)
+        body += codec.write_varint(len(chunk_data))
+        body += chunk_data
+        body += codec.write_varint(0)
+        body += self._map_chunk_light_tail_payload()
+        return bytes(body)
+
     def _send_update_time(self, codec: PacketCodec, world_age: int, day_time: int) -> None:
         body = struct.pack(">q", world_age) + struct.pack(">q", day_time) + codec.write_bool(True)
         codec.send_packet(PLAY_CB_UPDATE_TIME, body)
@@ -1927,30 +2223,11 @@ class SLiteServer:
         # run between building chunkData and sending it (otherwise Block Change can precede MAP_CHUNK
         # on the wire but the client applies MAP_CHUNK last and restores broken blocks).
         with self._world_lock:
-            body = bytearray()
-            body += struct.pack(">i", chunk_x)
-            body += struct.pack(">i", chunk_z)
             chunk_data, world_surface = self._build_chunk_data_unlocked(chunk_x, chunk_z)
             if self.config.validate_chunk_encoding:
                 self._validate_chunk_data(chunk_data, chunk_x, chunk_z)
-            body += self._encode_heightmaps_nbt(world_surface)
-            body += codec.write_varint(len(chunk_data))
-            body += chunk_data
-            body += codec.write_varint(0)  # blockEntities
-
-            light_sections = (self._world_height // 16) + 2
-            sky_mask = (1 << light_sections) - 1
-            body += self._encode_bitset([sky_mask])  # skyLightMask
-            body += self._encode_bitset([0])  # blockLightMask
-            body += self._encode_bitset([0])  # emptySkyLightMask
-            body += self._encode_bitset([sky_mask])  # emptyBlockLightMask
-            body += codec.write_varint(light_sections)  # skyLight arrays
-            full_sky = b"\xFF" * 2048
-            for _ in range(light_sections):
-                body += codec.write_varint(len(full_sky))
-                body += full_sky
-            body += codec.write_varint(0)  # blockLight arrays
-            codec.send_packet(PLAY_CB_MAP_CHUNK, bytes(body))
+            wire = self._compose_map_chunk_wire(codec, chunk_x, chunk_z, chunk_data, world_surface)
+            codec.send_packet(PLAY_CB_MAP_CHUNK, wire)
 
     def _sync_chunks_if_chunk_column_changed(self, codec: PacketCodec, player_state: dict) -> None:
         """Only load/unload chunks when the player crosses a chunk X/Z boundary (not every move packet)."""
@@ -1977,8 +2254,26 @@ class SLiteServer:
                 player_state["last_chunk_x"] = cx
                 player_state["last_chunk_z"] = cz
 
-            to_load = sorted(desired - loaded)
-            if to_load:
+            to_load = sorted(
+                desired - loaded,
+                key=lambda k: abs(k[0] - cx) + abs(k[1] - cz),
+            )
+            cl = getattr(self, "_four_cluster", None)
+            use_sched = (
+                cl is not None
+                and getattr(cl, "_sched_cmd_q", None) is not None
+                and bool(self.config.four_process_mode)
+                and bool(getattr(self.config, "scheduler_main_process", False))
+                and bool(getattr(self.config, "scheduler_chunk_placeholder_pipeline", False))
+                and bool(to_load)
+            )
+            if use_sched:
+                batch_id = next(self._sched_batch_seq)
+                self._sched_pending_batches[int(batch_id)] = (codec, player_state, len(to_load))
+                codec.send_packet(PLAY_CB_CHUNK_BATCH_START, b"")
+                cl.submit_chunk_sync_batch(int(batch_id), list(to_load))
+                loaded.update(to_load)
+            elif to_load:
                 codec.send_packet(PLAY_CB_CHUNK_BATCH_START, b"")
                 for key in to_load:
                     self._send_minimal_chunk(codec, key[0], key[1])
@@ -1987,9 +2282,13 @@ class SLiteServer:
                     PLAY_CB_CHUNK_BATCH_FINISHED,
                     codec.write_varint(len(to_load)),
                 )
+                player_state.setdefault("_chunks_real_ready", set()).update(to_load)
             for key in loaded - desired:
                 self._send_unload_chunk(codec, key[0], key[1])
                 loaded.discard(key)
+                rdy = player_state.get("_chunks_real_ready")
+                if isinstance(rdy, set):
+                    rdy.discard(key)
 
     def _send_unload_chunk(self, codec: PacketCodec, chunk_x: int, chunk_z: int) -> None:
         body = struct.pack(">i", chunk_z) + struct.pack(">i", chunk_x)
@@ -1999,26 +2298,13 @@ class SLiteServer:
         codec.send_packet(PLAY_CB_ACKNOWLEDGE_PLAYER_DIGGING, PacketCodec.write_varint(sequence_id))
 
     def _flush_chunk_columns_after_edit(self, wd: Path, chunk_keys: set[tuple[int, int]]) -> None:
-        """Persist overrides first (authoritative), then touched chunk binaries — tracks dirty set for shutdown."""
-        log_w = logging.getLogger("sliteserver.world")
-        try:
-            save_block_overrides(wd, self._world.export_block_overrides(), fsync=True)
-        except OSError as exc:
-            log_w.warning("Could not persist block overrides: %s", exc)
+        """Drop RAM chunk caches after edits; mark columns dirty. All disk writes run on shutdown only."""
+        del wd  # Kept for call-site compatibility; persistence is deferred.
         for cx, cz in chunk_keys:
             key = (cx, cz)
             self._chunk_column_cache.pop(key, None)
             self._spawn_chunk_persistent.pop(key, None)
-            if self.config.persist_generated_chunks:
-                self._dirty_chunk_columns.add(key)
-                try:
-                    raw, ws = self._materialize_chunk_column_unlocked(cx, cz)
-                    save_chunk_column(wd, cx, cz, raw, tuple(ws), fsync=True)
-                    self._dirty_chunk_columns.discard(key)
-                except Exception as exc:
-                    log_w.warning("Could not persist chunk column (%d,%d): %s", cx, cz, exc)
-            else:
-                invalidate_chunk_column_files(wd, cx, cz)
+            self._dirty_chunk_columns.add(key)
 
     def _record_container_state_sent(self, player_state: dict, sent_state_id: int) -> None:
         """Client echoes this ``stateId`` on the next ``Click Container`` (must match last outbound packet)."""
@@ -2028,9 +2314,101 @@ class SLiteServer:
         body = self._encode_position(x, y, z) + PacketCodec.write_varint(block_state_id)
         codec.send_packet(PLAY_CB_BLOCK_CHANGE, body)
 
+    def _send_block_change_all_players(self, x: int, y: int, z: int, block_state_id: int) -> None:
+        """Send block update to every play-mode connection (plugin / console setblock)."""
+        log_bc = logging.getLogger("sliteserver.block")
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            codec = ps.get("_codec")
+            if codec is None:
+                continue
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        self._send_block_change(codec, x, y, z, block_state_id)
+                else:
+                    self._send_block_change(codec, x, y, z, block_state_id)
+            except Exception:
+                log_bc.exception("block change broadcast failed for a session")
+
+    def _broadcast_update_time_all_players(self) -> None:
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            codec = ps.get("_codec")
+            if codec is None:
+                continue
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        self._send_update_time(
+                            codec,
+                            world_age=self._level_world_age,
+                            day_time=self._level_day_time,
+                        )
+                else:
+                    self._send_update_time(
+                        codec,
+                        world_age=self._level_world_age,
+                        day_time=self._level_day_time,
+                    )
+            except Exception:
+                logging.getLogger("sliteserver").exception("broadcast_update_time failed for a session")
+
+    def get_day_time_ticks(self) -> int:
+        """Level day time 0–23999 (plugin API)."""
+        return int(self._level_day_time)
+
+    def set_day_time_ticks(self, ticks: int) -> None:
+        """Set day time and notify all online players."""
+        self._level_day_time = int(ticks) % 24000
+        self._last_broadcast_day_time = self._level_day_time
+        self._broadcast_update_time_all_players()
+
+    def get_world_age_ticks(self) -> int:
+        return int(self._level_world_age)
+
+    def resolve_block_state_id(self, block: str | int) -> int | None:
+        """Resolve palette id from numeric id or registry name (``stone``, ``minecraft:stone``)."""
+        if isinstance(block, int):
+            return block
+        return _block_default_state_lookup(str(block))
+
+    def resolve_item_network_id(self, item: str | int) -> int | None:
+        """Resolve item stack network id from id or registry name."""
+        if isinstance(item, int):
+            return item
+        name = str(item).strip().lower().replace("minecraft:", "")
+        table = commands._items_name_to_id()
+        return table.get(name) or table.get("minecraft:" + name)
+
+    def apply_block_change(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        new_state: int,
+        *,
+        reason: str = "plugin",
+    ) -> None:
+        """Change block state, persistence, redstone/fluid hooks, and notify **all** online players."""
+        self._commit_world_block_change(
+            None,
+            x,
+            y,
+            z,
+            new_state,
+            reason,
+            player_state=None,
+            broadcast_all=True,
+        )
+
     def _commit_world_block_change(
         self,
-        codec: PacketCodec,
+        codec: PacketCodec | None,
         x: int,
         y: int,
         z: int,
@@ -2038,12 +2416,20 @@ class SLiteServer:
         reason: str,
         *,
         player_state: dict | None = None,
+        broadcast_all: bool = False,
+        skip_gravity: bool = False,
     ) -> None:
+        if not broadcast_all and codec is None:
+            raise ValueError("codec is required unless broadcast_all=True")
         drop_prev: int | None = None
         with self._world_lock:
             prev = self._world.block_state_at(x, y, z)
             self._world.set_block_state(x, y, z, new_state)
-            self._send_block_change(codec, x, y, z, new_state)
+            if broadcast_all:
+                self._send_block_change_all_players(x, y, z, new_state)
+            else:
+                assert codec is not None
+                self._send_block_change(codec, x, y, z, new_state)
             if self.config.log_block_updates:
                 logging.getLogger("sliteserver.block").info(
                     "%s (%d,%d,%d) state %d -> %d",
@@ -2054,28 +2440,469 @@ class SLiteServer:
                     prev,
                     new_state,
                 )
-            rs_chunks = self._after_block_change(codec, x, y, z)
-            wd = self._world_directory()
+            rs_chunks = self._after_block_change(codec, x, y, z, broadcast_all=broadcast_all)
+            wd = self.world_directory()
             affected: set[tuple[int, int]] = {(x // 16, z // 16)} | set(rs_chunks)
-            affected |= self._fluid_side_effects(codec, x, y, z, prev, new_state)
+            affected |= self._fluid_side_effects(
+                codec, x, y, z, prev, new_state, broadcast_all=broadcast_all
+            )
             self._flush_chunk_columns_after_edit(wd, affected)
             if reason == "dig" and prev != AIR_STATE and new_state == AIR_STATE:
                 drop_prev = prev
+            if prev != AIR_STATE and new_state == AIR_STATE and not skip_gravity:
+                self._enqueue_falling_column_after_air_unlocked(
+                    codec, x, z, broadcast_all=broadcast_all, player_state=player_state
+                )
         if (
             player_state is not None
             and drop_prev is not None
             and self.config.block_item_drops
         ):
-            self._spawn_block_drop_items(codec, player_state, x, y, z, drop_prev)
+            drop_codec = player_state.get("_codec") if broadcast_all else codec
+            if drop_codec is not None:
+                self._spawn_block_drop_items(drop_codec, player_state, x, y, z, drop_prev)
+
+    def _broadcast_play_packet(self, packet_id: int, body: bytes) -> None:
+        """Send a play-phase packet to every connected play client (best-effort)."""
+        log_bc = logging.getLogger("sliteserver.block")
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            c = ps.get("_codec")
+            if c is None:
+                continue
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        c.send_packet(packet_id, body)
+                else:
+                    c.send_packet(packet_id, body)
+            except Exception:
+                log_bc.exception("broadcast play packet failed for a session")
+
+    def _send_play_packet_targeted(
+        self,
+        codec: PacketCodec | None,
+        broadcast_all: bool,
+        player_state: dict | None,
+        packet_id: int,
+        body: bytes,
+    ) -> None:
+        if broadcast_all:
+            self._broadcast_play_packet(packet_id, body)
+            return
+        if codec is None:
+            return
+        lock = player_state.get("_session_lock") if player_state else None
+        try:
+            if lock is not None:
+                with lock:
+                    codec.send_packet(packet_id, body)
+            else:
+                codec.send_packet(packet_id, body)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _encode_falling_block_metadata(spawn_bx: int, spawn_by: int, spawn_bz: int) -> bytes:
+        """Entity metadata index 8: spawn block position (protocol type ``block_pos`` = 10)."""
+        buf = bytearray()
+        buf.append(8)
+        buf.extend(PacketCodec.write_varint(10))
+        buf.extend(SLiteServer._encode_position(spawn_bx, spawn_by, spawn_bz))
+        buf.append(255)
+        return bytes(buf)
+
+    def _spawn_falling_block_entity_unlocked(
+        self,
+        bx: int,
+        by: int,
+        bz: int,
+        block_state_id: int,
+        codec: PacketCodec | None,
+        broadcast_all: bool,
+        player_state: dict | None,
+    ) -> None:
+        """Spawn ``minecraft:falling_block`` at block column (bx,bz); caller holds ``_world_lock``."""
+        entries = entity_type_registry_entries()
+        if not entries or "minecraft:falling_block" not in entries:
+            return
+        tid = entries.index("minecraft:falling_block")
+        eid = next(self._next_falling_entity_id)
+        ex = float(bx) + 0.5
+        ey = float(by) + 0.5
+        ez = float(bz) + 0.5
+        body = bytearray()
+        body += PacketCodec.write_varint(eid)
+        body += PacketCodec.write_uuid(uuid.uuid4())
+        body += PacketCodec.write_varint(tid)
+        body += struct.pack(">ddd", ex, ey, ez)
+        body += struct.pack(">bbb", 0, 0, 0)
+        body += PacketCodec.write_varint(int(block_state_id))
+        body += struct.pack(">hhh", 0, 0, 0)
+        spawn_pkt = bytes(body)
+        meta = self._encode_falling_block_metadata(bx, by, bz)
+        meta_pkt = PacketCodec.write_varint(eid) + meta
+        self._send_play_packet_targeted(
+            codec, broadcast_all, player_state, PLAY_CB_SPAWN_ENTITY, spawn_pkt
+        )
+        self._send_play_packet_targeted(
+            codec, broadcast_all, player_state, PLAY_CB_ENTITY_METADATA, meta_pkt
+        )
+        self._falling_block_entities.append(
+            {
+                "eid": eid,
+                "x": ex,
+                "y": ey,
+                "z": ez,
+                "vy": 0.0,
+                "block_state": int(block_state_id),
+                "broadcast_all": broadcast_all,
+                "codec": codec,
+                "player_state": player_state,
+            }
+        )
+
+    def _enqueue_falling_column_after_air_unlocked(
+        self,
+        codec: PacketCodec | None,
+        col_x: int,
+        col_z: int,
+        *,
+        broadcast_all: bool,
+        player_state: dict | None,
+    ) -> None:
+        """Turn lowest unsupported gravity blocks in this column into ``falling_block`` entities."""
+        wd = self.world_directory()
+        while True:
+            hit = lowest_unsupported_gravity(
+                self._world, col_x, col_z, self._world_min_y, self._world.max_y
+            )
+            if hit is None:
+                break
+            bx, by, bz, sid = hit
+            prev = sid
+            self._world.set_block_state(bx, by, bz, AIR_STATE)
+            if broadcast_all:
+                self._send_block_change_all_players(bx, by, bz, AIR_STATE)
+            else:
+                assert codec is not None
+                self._send_block_change(codec, bx, by, bz, AIR_STATE)
+            touched: set[tuple[int, int]] = {(bx // 16, bz // 16)}
+            rs_chunks = self._after_block_change(codec, bx, by, bz, broadcast_all=broadcast_all)
+            touched.update(rs_chunks)
+            touched |= self._fluid_side_effects(
+                codec, bx, by, bz, prev, AIR_STATE, broadcast_all=broadcast_all
+            )
+            self._flush_chunk_columns_after_edit(wd, touched)
+            self._spawn_falling_block_entity_unlocked(
+                bx, by, bz, sid, codec, broadcast_all, player_state
+            )
+
+    def _codec_for_falling_drops(self, ent: dict) -> tuple[PacketCodec | None, dict | None]:
+        ps = ent.get("player_state")
+        if isinstance(ps, dict) and ps.get("_codec") is not None:
+            return ps.get("_codec"), ps
+        with self._active_play_lock:
+            for s in self._active_play_states:
+                c = s.get("_codec")
+                if c is not None:
+                    return c, s
+        return None, None
+
+    def _land_falling_block_ent(self, ent: dict, cx: int, place_y: int, cz: int, wd: Path) -> None:
+        """Destroy entity packet, place block or drop items, then settle column again."""
+        eid = int(ent["eid"])
+        sid = int(ent["block_state"])
+        bc = bool(ent.get("broadcast_all"))
+        codec = ent.get("codec")
+        ps = ent.get("player_state")
+        dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
+        self._send_play_packet_targeted(codec, bc, ps, PLAY_CB_ENTITY_DESTROY, dbuf)
+        if self._world_min_y <= place_y <= self._world.max_y and self._world.block_state_at(cx, place_y, cz) == AIR_STATE:
+            self._world.set_block_state(cx, place_y, cz, sid)
+            if bc:
+                self._send_block_change_all_players(cx, place_y, cz, sid)
+            else:
+                if codec is not None:
+                    self._send_block_change(codec, cx, place_y, cz, sid)
+            touched: set[tuple[int, int]] = {(cx // 16, cz // 16)}
+            rs_chunks = self._after_block_change(codec, cx, place_y, cz, broadcast_all=bc)
+            touched.update(rs_chunks)
+            touched |= self._fluid_side_effects(
+                codec, cx, place_y, cz, AIR_STATE, sid, broadcast_all=bc
+            )
+            self._flush_chunk_columns_after_edit(wd, touched)
+        elif self.config.block_item_drops:
+            dcodec, dps = self._codec_for_falling_drops(ent)
+            if dcodec is not None and dps is not None:
+                dy = max(self._world_min_y, min(self._world.max_y, place_y))
+                self._spawn_block_drop_items(dcodec, dps, cx, dy, cz, sid)
+        self._enqueue_falling_column_after_air_unlocked(
+            codec, cx, cz, broadcast_all=bc, player_state=ps
+        )
+
+    def _tick_falling_blocks(self, dt: float) -> None:
+        """Integrate vertical motion for global falling_block entities (caller not holding ``_world_lock``)."""
+        if dt <= 0:
+            return
+        # Minecraft Y is up; downward motion needs negative vy (gravity reduces vy each tick).
+        g = 32.0
+        scale = 4096
+        wd = self.world_directory()
+        with self._world_lock:
+            if not self._falling_block_entities:
+                return
+            pending = self._falling_block_entities
+            self._falling_block_entities = []
+            for ent in pending:
+                vy = float(ent["vy"]) - g * dt
+                ent["vy"] = vy
+                ny = float(ent["y"]) + vy * dt
+                nx_f = float(ent["x"])
+                nz_f = float(ent["z"])
+                cx = int(math.floor(nx_f))
+                cz = int(math.floor(nz_f))
+                if ny < float(self._world_min_y) - 8.0:
+                    eid = int(ent["eid"])
+                    dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
+                    self._send_play_packet_targeted(
+                        ent.get("codec"),
+                        bool(ent.get("broadcast_all")),
+                        ent.get("player_state"),
+                        PLAY_CB_ENTITY_DESTROY,
+                        dbuf,
+                    )
+                    if self.config.block_item_drops:
+                        dcodec, dps = self._codec_for_falling_drops(ent)
+                        if dcodec is not None and dps is not None:
+                            self._spawn_block_drop_items(
+                                dcodec,
+                                dps,
+                                cx,
+                                max(self._world_min_y, int(ent["y"])),
+                                cz,
+                                int(ent["block_state"]),
+                            )
+                    self._enqueue_falling_column_after_air_unlocked(
+                        ent.get("codec"),
+                        cx,
+                        cz,
+                        broadcast_all=bool(ent.get("broadcast_all")),
+                        player_state=ent.get("player_state"),
+                    )
+                    continue
+                by_cell = int(math.floor(ny - 0.5))
+                rest_ey: float | None = None
+                if self._world_min_y <= by_cell <= self._world.max_y:
+                    st = self._world.block_state_at(cx, by_cell, cz)
+                    if st != AIR_STATE:
+                        rest_ey = float(by_cell) + 1.5
+                if rest_ey is not None and ny <= rest_ey + 1e-3:
+                    place_y = by_cell + 1
+                    self._land_falling_block_ent(ent, cx, place_y, cz, wd)
+                    continue
+                oy = float(ent["y"])
+                ent["y"] = ny
+                oyi = int(round(oy * scale))
+                nyi = int(round(ny * scale))
+                dyi = nyi - oyi
+                if dyi != 0 and abs(dyi) <= 32767:
+                    pkt = (
+                        PacketCodec.write_varint(int(ent["eid"]))
+                        + struct.pack(">hhh", 0, dyi, 0)
+                        + PacketCodec.write_bool(True)
+                    )
+                    self._send_play_packet_targeted(
+                        ent.get("codec"),
+                        bool(ent.get("broadcast_all")),
+                        ent.get("player_state"),
+                        PLAY_CB_REL_ENTITY_MOVE,
+                        pkt,
+                    )
+                self._falling_block_entities.append(ent)
+
+    def _maybe_tick_falling_blocks(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+        """Run falling_block physics once per tick (lexicographically first online player only)."""
+        if dt <= 0:
+            return
+        with self._active_play_lock:
+            names = sorted(str(s.get("player_name") or "") for s in self._active_play_states)
+        mine = str(player_state.get("player_name") or "")
+        if not names or mine != names[0]:
+            return
+        self._tick_falling_blocks(dt)
+
+    def _broadcast_explosion_particles(self, x: float, y: float, z: float) -> None:
+        """Best-effort explosion particle burst to every play connection."""
+        body = bytearray()
+        body += PacketCodec.write_bool(False)  # longDistance
+        body += PacketCodec.write_bool(True)  # alwaysShow
+        body += struct.pack(">ddd", x, y, z)
+        body += struct.pack(">fff", 1.5, 1.0, 1.5)
+        body += struct.pack(">f", 0.25)
+        body += struct.pack(">i", 32)
+        body += PacketCodec.write_varint(22)  # Particle type: explosion
+        pkt = bytes(body)
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            c = ps.get("_codec")
+            if c is None:
+                continue
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        c.send_packet(PLAY_CB_WORLD_PARTICLES, pkt)
+                else:
+                    c.send_packet(PLAY_CB_WORLD_PARTICLES, pkt)
+            except OSError:
+                pass
+
+    def _explosion_at(
+        self,
+        centre: tuple[float, float, float],
+        blast_radius: float,
+        *,
+        drop_player_state: dict | None,
+        drop_decay: float = 0.0,
+    ) -> None:
+        """Destroy blocks in a sphere, drops, gravity settle, particle + damage nearby players."""
+        cx = int(math.floor(centre[0]))
+        cy = int(math.floor(centre[1]))
+        cz = int(math.floor(centre[2]))
+        rng = random.Random((self._world.seed ^ cx * 715827883 ^ cz * 12207081 ^ cy) & 0xFFFFFFFF)
+        columns: set[tuple[int, int]] = set()
+        to_break: list[tuple[int, int, int, int]] = []
+        wd = self.world_directory()
+        with self._world_lock:
+            for bx, by, bz in iter_sphere_blocks(cx, cy, cz, blast_radius):
+                sid = self._world.block_state_at(bx, by, bz)
+                if sid == AIR_STATE or is_explosion_proof(sid):
+                    continue
+                to_break.append((bx, by, bz, sid))
+            random.shuffle(to_break)
+            for bx, by, bz, sid in to_break:
+                self._world.set_block_state(bx, by, bz, AIR_STATE)
+                self._send_block_change_all_players(bx, by, bz, AIR_STATE)
+                rs_chunks = self._after_block_change(None, bx, by, bz, broadcast_all=True)
+                touched: set[tuple[int, int]] = {(bx // 16, bz // 16)} | set(rs_chunks)
+                touched |= self._fluid_side_effects(None, bx, by, bz, sid, AIR_STATE, broadcast_all=True)
+                self._flush_chunk_columns_after_edit(wd, touched)
+                columns.add((bx, bz))
+            for col_x, col_z in columns:
+                self._enqueue_falling_column_after_air_unlocked(
+                    None, col_x, col_z, broadcast_all=True, player_state=None
+                )
+
+        self._broadcast_explosion_particles(float(cx) + 0.5, float(cy) + 0.5, float(cz) + 0.5)
+
+        if self.config.block_item_drops and drop_player_state is not None:
+            drop_codec = drop_player_state.get("_codec")
+            if drop_codec is not None:
+                for bx, by, bz, sid in to_break:
+                    if not explosion_drop_rng(rng, drop_decay):
+                        continue
+                    self._spawn_block_drop_items(drop_codec, drop_player_state, bx, by, bz, sid)
+
+        max_dmg = 12.0 * (1.0 - min(1.0, 3.0 / max(0.25, blast_radius)))
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            c = ps.get("_codec")
+            if c is None:
+                continue
+            px = float(ps.get("x", 0.0))
+            py = float(ps.get("y", 0.0))
+            pz = float(ps.get("z", 0.0))
+            dist = math.sqrt((px - centre[0]) ** 2 + (py - centre[1]) ** 2 + (pz - centre[2]) ** 2)
+            if dist > blast_radius + 2.5:
+                continue
+            dmg = max_dmg * max(0.0, 1.0 - dist / (blast_radius + 2.5))
+            if dmg < 0.25:
+                continue
+            yaw = math.degrees(math.atan2(px - centre[0], pz - centre[2]))
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        self._damage_player(c, ps, dmg, yaw)
+                else:
+                    self._damage_player(c, ps, dmg, yaw)
+            except OSError:
+                pass
+
+    def _prime_tnt(
+        self,
+        codec: PacketCodec,
+        player_state: dict,
+        tx: int,
+        ty: int,
+        tz: int,
+    ) -> None:
+        """Remove TNT block and start a short fuse (tracked on this player's entity list)."""
+        self._commit_world_block_change(
+            codec,
+            tx,
+            ty,
+            tz,
+            AIR_STATE,
+            "prime_tnt",
+            player_state=player_state,
+            broadcast_all=False,
+        )
+        player_state.setdefault("_world_entities", []).append(
+            {
+                "kind": "primed_tnt",
+                "x": float(tx) + 0.5,
+                "y": float(ty),
+                "z": float(tz) + 0.5,
+                "fuse": 4.0,
+            }
+        )
+        gm = player_state.get("gamemode")
+        if gm in ("survival", "adventure"):
+            sel = int(player_state["selected_hotbar"]) % 9
+            hid = player_state["hotbar_item_id"][sel]
+            if hid is not None:
+                cnt = int(player_state["hotbar_item_count"][sel])
+                if cnt <= 1:
+                    player_state["hotbar_item_id"][sel] = None
+                    player_state["hotbar_item_count"][sel] = 0
+                else:
+                    player_state["hotbar_item_count"][sel] = cnt - 1
+                self._send_hotbar_set_slot(codec, player_state, sel)
+
+    def _tick_physics_entities(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+        if dt <= 0:
+            return
+        kept: list[dict] = []
+        for ent in player_state.get("_world_entities") or []:
+            if ent.get("kind") == "primed_tnt":
+                ent["fuse"] = float(ent.get("fuse", 4.0)) - dt
+                if ent["fuse"] <= 0:
+                    self._explosion_at(
+                        (float(ent["x"]), float(ent["y"]), float(ent["z"])),
+                        4.0,
+                        drop_player_state=player_state,
+                        drop_decay=0.0,
+                    )
+                    continue
+            kept.append(ent)
+        player_state["_world_entities"] = kept
 
     def _fluid_side_effects(
         self,
-        codec: PacketCodec,
+        codec: PacketCodec | None,
         x: int,
         y: int,
         z: int,
         prev: int,
         new_state: int,
+        *,
+        broadcast_all: bool = False,
     ) -> set[tuple[int, int]]:
         if not self.config.fluid_flow:
             return set()
@@ -2084,7 +2911,11 @@ class SLiteServer:
 
         def apply(ix: int, iy: int, iz: int, sid: int) -> None:
             self._world.set_block_state(ix, iy, iz, sid)
-            self._send_block_change(codec, ix, iy, iz, sid)
+            if broadcast_all:
+                self._send_block_change_all_players(ix, iy, iz, sid)
+            else:
+                assert codec is not None
+                self._send_block_change(codec, ix, iy, iz, sid)
             touched.add((ix // 16, iz // 16))
 
         if new_state == AIR_STATE:
@@ -2112,7 +2943,15 @@ class SLiteServer:
             )
         return touched
 
-    def _after_block_change(self, codec: PacketCodec, x: int, y: int, z: int) -> frozenset[tuple[int, int]]:
+    def _after_block_change(
+        self,
+        codec: PacketCodec | None,
+        x: int,
+        y: int,
+        z: int,
+        *,
+        broadcast_all: bool = False,
+    ) -> frozenset[tuple[int, int]]:
         log_rs = logging.getLogger("sliteserver.redstone")
         detail_fn = log_rs.debug if self.config.log_redstone_detail else None
         if self.config.log_neighbor_notifies:
@@ -2123,7 +2962,11 @@ class SLiteServer:
             )
 
         def send_wire(px: int, py: int, pz: int, sid: int) -> None:
-            self._send_block_change(codec, px, py, pz, sid)
+            if broadcast_all:
+                self._send_block_change_all_players(px, py, pz, sid)
+            else:
+                assert codec is not None
+                self._send_block_change(codec, px, py, pz, sid)
 
         n, rs_chunks = refresh_redstone_network(self._world, (x, y, z), send_wire, detail_fn)
         if n > 0:
@@ -2165,6 +3008,19 @@ class SLiteServer:
         if status != 2 and not (status == 0 and instant_break):
             return
         x, y, z = self._decode_position_packed(pos_raw)
+        pm = self.plugin_manager
+        if pm is not None:
+            pname = str(player_state.get("player_name", ""))
+            ev = BlockBreakEvent(
+                server=self,
+                player=self._plugin_player(pname, player_state),
+                x=x,
+                y=y,
+                z=z,
+            )
+            pm.dispatch(ev)
+            if ev.cancelled:
+                return
         self._commit_world_block_change(codec, x, y, z, 0, "dig", player_state=player_state)
 
     def _handle_block_place(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
@@ -2196,6 +3052,14 @@ class SLiteServer:
 
         with self._world_lock:
             ref_state = self._world.block_state_at(rx, ry, rz)
+            if is_tnt_block(ref_state):
+                sel = int(player_state["selected_hotbar"]) % 9
+                held_id = player_state["hotbar_item_id"][sel]
+                if held_id is not None:
+                    inm = _item_registry_name(held_id)
+                    if inm in ("flint_and_steel", "fire_charge"):
+                        self._prime_tnt(codec, player_state, rx, ry, rz)
+                        return
             if FlatWorld.is_chest_state(ref_state):
                 self._open_chest_window(codec, player_state, rx, ry, rz)
                 return
@@ -2256,6 +3120,43 @@ class SLiteServer:
                     (nx, ny, nz),
                 )
             if place_state is None:
+                return
+            pm = self.plugin_manager
+            if pm is not None:
+                pname = str(player_state.get("player_name", ""))
+                ev = BlockPlaceEvent(
+                    server=self,
+                    player=self._plugin_player(pname, player_state),
+                    x=nx,
+                    y=ny,
+                    z=nz,
+                    block_state_id=place_state,
+                )
+                pm.dispatch(ev)
+                if ev.cancelled:
+                    return
+            if is_gravity_block(place_state) and self._world.block_state_at(nx, ny - 1, nz) == AIR_STATE:
+                self._spawn_falling_block_entity_unlocked(
+                    nx,
+                    ny,
+                    nz,
+                    place_state,
+                    codec,
+                    broadcast_all=False,
+                    player_state=player_state,
+                )
+                gm = player_state.get("gamemode")
+                if gm in ("survival", "adventure") and place_state != AIR_STATE:
+                    sel = int(player_state["selected_hotbar"]) % 9
+                    hid = player_state["hotbar_item_id"][sel]
+                    if hid is not None:
+                        cnt = int(player_state["hotbar_item_count"][sel])
+                        if cnt <= 1:
+                            player_state["hotbar_item_id"][sel] = None
+                            player_state["hotbar_item_count"][sel] = 0
+                        else:
+                            player_state["hotbar_item_count"][sel] = cnt - 1
+                        self._send_hotbar_set_slot(codec, player_state, sel)
                 return
             self._commit_world_block_change(codec, nx, ny, nz, place_state, "place")
             gm = player_state.get("gamemode")
@@ -2519,6 +3420,8 @@ class SLiteServer:
             self._send_chest_9x3_combined_window_items(codec, player_state, ow)
 
     def _apply_serverbound_look(self, payload: bytes, player_state: dict) -> None:
+        if player_state.get("_teleport_pending_id") is not None:
+            return
         if len(payload) < 9:
             return
         player_state["yaw"] = struct.unpack(">f", payload[0:4])[0]
@@ -2591,10 +3494,69 @@ class SLiteServer:
             inner = text[1:].strip()
             self._dispatch_chat_line(codec, inner, player_state, player_name)
         else:
+            pm = self.plugin_manager
+            if pm is not None:
+                ev = PlayerChatEvent(
+                    server=self,
+                    player=self._plugin_player(player_name, player_state),
+                    message=text,
+                )
+                pm.dispatch(ev)
+                if ev.cancelled:
+                    return
             self._send_system_chat(codec, f"<{player_name}> {text}")
 
     def _dispatch_chat_line(self, codec: PacketCodec, line: str, player_state: dict, player_name: str) -> None:
+        pm = self.plugin_manager
+        if pm is not None:
+            ev = PlayerCommandEvent(
+                server=self,
+                player=self._plugin_player(player_name, player_state),
+                line=line.strip(),
+            )
+            pm.dispatch(ev)
+            if ev.cancelled:
+                return
         commands.dispatch_command(self, codec, player_state, player_name, line)
+
+    def _sched_placeholder_chunk_pipeline_active(self) -> bool:
+        """True when join uses async placeholder MAP_CHUNK + real follow-up (see ``scheduler_process``)."""
+        if not self._enable_chunk_packet:
+            return False
+        cl = getattr(self, "_four_cluster", None)
+        return (
+            cl is not None
+            and getattr(cl, "_sched_cmd_q", None) is not None
+            and self.config.four_process_mode
+            and getattr(self.config, "scheduler_main_process", False)
+            and getattr(self.config, "scheduler_chunk_placeholder_pipeline", False)
+        )
+
+    def _maybe_send_chunk_gate_position_resync(self, player_state: dict) -> None:
+        """Keep sending authoritative ``PLAY_CB_POSITION`` so the client rubber-bands until real chunks arrive."""
+        if not self._sched_placeholder_chunk_pipeline_active():
+            return
+        if player_state.get("_teleport_pending_id") is not None:
+            return
+        codec = player_state.get("_codec")
+        if codec is None:
+            return
+        now = time.time()
+        cd = max(0.05, float(self.config.movement_burst_sync_cooldown_sec))
+        last = float(player_state.get("_chunk_gate_last_cb_sync", 0.0))
+        if now - last < cd:
+            return
+        player_state["_chunk_gate_last_cb_sync"] = now
+        tid = int(player_state.get("teleport_id", 1)) + 1
+        player_state["teleport_id"] = tid
+        self._send_teleport(
+            codec,
+            player_state,
+            float(player_state["x"]),
+            float(player_state["y"]),
+            float(player_state["z"]),
+            tid,
+        )
 
     def _maybe_send_burst_position_sync(self, codec: PacketCodec, player_state: dict) -> None:
         """After dropping excess movement, sync authoritative position/yaw to the client (rate-limited)."""
@@ -2616,6 +3578,7 @@ class SLiteServer:
         )
 
     def _send_teleport(self, codec: PacketCodec, player_state: dict, x: float, y: float, z: float, teleport_id: int) -> None:
+        player_state["_teleport_pending_id"] = int(teleport_id)
         body = bytearray()
         body += codec.write_varint(teleport_id)
         body += struct.pack(">d", x)
@@ -2642,7 +3605,7 @@ class SLiteServer:
     ) -> None:
         if not self.config.record_block_entity_nbt:
             return
-        path = self._world_directory() / self.config.block_entity_audit_file
+        path = self.world_directory() / self.config.block_entity_audit_file
         log_be = logging.getLogger("sliteserver.block_entity_nbt")
         rec: dict[str, object] = {
             "ts": time.time(),
@@ -2768,38 +3731,56 @@ class SLiteServer:
         with self._world_lock:
             return self._build_chunk_data_unlocked(chunk_x, chunk_z)
 
-    def _world_directory(self) -> Path:
+    def world_directory(self) -> Path:
         root = Path(__file__).resolve().parent.parent
         wd = Path(self.config.world_dir)
         return wd if wd.is_absolute() else (root / wd)
 
-    def _prepare_spawn_chunks(self) -> None:
-        """Load or generate spawn columns once; payloads live under world_dir/chunks (same as runtime saves)."""
-        r = self.config.spawn_radius_chunks
-        if r is None:
-            r = max(1, self.config.view_distance)
-        world_dir = self._world_directory()
+    def plugins_directory(self) -> Path:
+        root = Path(__file__).resolve().parent.parent
+        pd = Path(self.config.plugins_dir)
+        return pd if pd.is_absolute() else (root / pd)
+
+    def broadcast_system_chat(self, message: str) -> None:
+        log_pl = logging.getLogger("sliteserver.plugins")
+        with self._active_play_lock:
+            states = list(self._active_play_states)
+        for ps in states:
+            codec = ps.get("_codec")
+            if codec is None:
+                continue
+            lock = ps.get("_session_lock")
+            try:
+                if lock is not None:
+                    with lock:
+                        self._send_system_chat(codec, message)
+                else:
+                    self._send_system_chat(codec, message)
+            except Exception:
+                log_pl.exception("broadcast_system_chat failed for a session")
+
+    def _plugin_player(self, player_name: str, player_state: dict):
+        return player_from_state(
+            self,
+            player_name,
+            player_state.get("player_uuid"),
+            player_state,
+        )
+
+    def _drain_spawn_prepare_futures(
+        self,
+        futures: list[concurrent.futures.Future],
+        total_chunks: int,
+        progress_prefix: str,
+    ) -> tuple[int, int]:
+        """Merge ``_spawn_prepare_one`` results into spawn cache / LRU (same rules as spawn prep)."""
         loaded = 0
         generated = 0
-        span = 2 * r + 1
-        total_chunks = span * span
+        if not futures:
+            return loaded, generated
         last_pct = 0
-        bo = load_block_overrides(world_dir)
-        if bo:
-            self._world.import_block_overrides(bo)
-            logging.info(
-                "Loaded %d block overrides from %s",
-                len(bo),
-                block_overrides_path(world_dir),
-            )
-
-        logging.info("Preparing spawn level: 0 %%")
-        futures = [
-            self._chunk_executor.submit(self._spawn_prepare_one, world_dir, cx, cz)
-            for cx in range(-r, r + 1)
-            for cz in range(-r, r + 1)
-        ]
         done = 0
+        logging.info("%s: 0 %%", progress_prefix)
         for fut in concurrent.futures.as_completed(futures):
             row = fut.result()
             if row[0] == "disk":
@@ -2824,10 +3805,92 @@ class SLiteServer:
             pct = (100 * done) // total_chunks if total_chunks else 100
             if pct != last_pct:
                 last_pct = pct
-                logging.info("Preparing spawn level: %d %%", pct)
+                logging.info("%s: %d %%", progress_prefix, pct)
+        return loaded, generated
+
+    def _prepare_spawn_chunks(self) -> None:
+        """Load or generate spawn columns once; payloads live under world_dir/chunks (same as runtime saves)."""
+        r = self.config.spawn_radius_chunks
+        if r is None:
+            r = max(1, self.config.view_distance)
+        world_dir = self.world_directory()
+        span = 2 * r + 1
+        total_chunks = span * span
+        bo = load_block_overrides(world_dir)
+        if bo:
+            self._world.import_block_overrides(bo)
+            logging.info(
+                "Loaded %d block overrides from %s",
+                len(bo),
+                block_overrides_path(world_dir),
+            )
+
+        futures = [
+            self._chunk_executor.submit(self._spawn_prepare_one, world_dir, cx, cz)
+            for cx in range(-r, r + 1)
+            for cz in range(-r, r + 1)
+        ]
+        loaded, generated = self._drain_spawn_prepare_futures(
+            futures, total_chunks, "Preparing spawn level"
+        )
         logging.info(
             "Spawn chunks (radius %d): %d loaded from disk, %d generated into %s",
             r,
+            loaded,
+            generated,
+            world_dir / "chunks",
+        )
+
+    def _preload_saved_player_vicinity_chunks(self) -> None:
+        """Warm ``_spawn_chunk_persistent`` / LRU around each ``playerdata`` ``Pos`` (same footprint as login chunks)."""
+        if not self.config.preload_saved_player_chunks:
+            return
+        world_dir = self.world_directory()
+        positions = list_saved_player_positions(world_dir)
+        if not positions:
+            logging.info("Saved-player chunk preload: no playerdata positions found")
+            return
+        vd = max(0, int(self.config.view_distance))
+        persistent_set = set(self._spawn_chunk_persistent.keys())
+        all_keys: set[tuple[int, int]] = set()
+        for x, _y, z in positions:
+            cx = int(math.floor(x)) // 16
+            cz = int(math.floor(z)) // 16
+            for dx in range(-vd, vd + 1):
+                for dz in range(-vd, vd + 1):
+                    all_keys.add((cx + dx, cz + dz))
+        overlap = sum(1 for k in all_keys if k in persistent_set)
+        to_prep = [k for k in all_keys if k not in persistent_set]
+        total = len(to_prep)
+        logging.info(
+            "Saved-player chunk preload: %d saved position(s), %d unique chunk columns "
+            "(%d already in spawn cache), preparing %d",
+            len(positions),
+            len(all_keys),
+            overlap,
+            total,
+        )
+        if not to_prep:
+            return
+        bo = load_block_overrides(world_dir)
+        if bo:
+            self._world.import_block_overrides(bo)
+            if not self.config.pregenerate_spawn:
+                logging.info(
+                    "Loaded %d block overrides from %s",
+                    len(bo),
+                    block_overrides_path(world_dir),
+                )
+        futures = [
+            self._chunk_executor.submit(self._spawn_prepare_one, world_dir, cx, cz)
+            for cx, cz in to_prep
+        ]
+        loaded, generated = self._drain_spawn_prepare_futures(
+            futures, total, "Preparing saved-player vicinity"
+        )
+        logging.info(
+            "Saved-player vicinity (view_distance=%d): %d loaded from disk, %d generated into %s",
+            vd,
             loaded,
             generated,
             world_dir / "chunks",
@@ -2881,7 +3944,7 @@ class SLiteServer:
         self._chunk_column_cache[key] = (chunk_data, world_surface)
         if write_disk and self.config.persist_generated_chunks:
             try:
-                save_chunk_column(self._world_directory(), chunk_x, chunk_z, chunk_data, world_surface)
+                save_chunk_column(self.world_directory(), chunk_x, chunk_z, chunk_data, world_surface)
             except OSError as exc:
                 logging.getLogger("sliteserver.world").warning(
                     "Could not persist chunk column (%d,%d): %s",
@@ -2892,7 +3955,7 @@ class SLiteServer:
 
     def _build_chunk_data_unlocked(self, chunk_x: int, chunk_z: int) -> tuple[bytes, list[int]]:
         key = (chunk_x, chunk_z)
-        world_dir = self._world_directory()
+        world_dir = self.world_directory()
         if not self._world.overrides_affect_chunk(chunk_x, chunk_z):
             hit = self._chunk_column_cache.get(key)
             if hit is not None:
@@ -2901,7 +3964,8 @@ class SLiteServer:
             hit = self._spawn_chunk_persistent.get(key)
             if hit is not None:
                 chunk_data, ws_t = hit
-                self._cache_pristine_column(chunk_x, chunk_z, chunk_data, ws_t, write_disk=False)
+                # Persistent spawn/saved-vicinity columns: avoid LRU insert on every MAP_CHUNK
+                # (join can touch 100+ columns; LRU churn evicts useful columns and adds overhead).
                 return chunk_data, list(ws_t)
             disk = load_chunk_column_from_disk(world_dir, chunk_x, chunk_z)
             if disk is not None:
@@ -2942,7 +4006,27 @@ class SLiteServer:
         s = u if u < 0x8000000000000000 else u - 0x10000000000000000
         return struct.pack(">q", s)
 
-    def _encode_heightmaps_nbt(self, world_surface: list[int]) -> bytes:
+    def _map_chunk_light_tail_payload(self) -> bytes:
+        """Bitmasks + full-sky section payloads (constant for a fixed ``_world_height``)."""
+        if self._map_chunk_light_tail_cache is not None:
+            return self._map_chunk_light_tail_cache
+        light_sections = (self._world_height // 16) + 2
+        sky_mask = (1 << light_sections) - 1
+        body = bytearray()
+        body += self._encode_bitset([sky_mask])  # skyLightMask
+        body += self._encode_bitset([0])  # blockLightMask
+        body += self._encode_bitset([0])  # emptySkyLightMask
+        body += self._encode_bitset([sky_mask])  # emptyBlockLightMask
+        body += PacketCodec.write_varint(light_sections)  # skyLight arrays
+        full_sky = b"\xFF" * 2048
+        for _ in range(light_sections):
+            body += PacketCodec.write_varint(len(full_sky))
+            body += full_sky
+        body += PacketCodec.write_varint(0)  # blockLight arrays
+        self._map_chunk_light_tail_cache = bytes(body)
+        return self._map_chunk_light_tail_cache
+
+    def _encode_heightmaps_nbt(self, world_surface: Sequence[int]) -> bytes:
         # NBT root compound with MOTION_BLOCKING and WORLD_SURFACE long arrays.
         packed = self._pack_heightmap(world_surface)
         root = Compound(
@@ -2953,25 +4037,52 @@ class SLiteServer:
         )
         return self._nbt_to_bytes(root)
 
-    def _pack_heightmap(self, world_surface: list[int]) -> list[int]:
+    def _pack_heightmap(self, world_surface: Sequence[int]) -> list[int]:
         # For world min_y=-64, heightmaps store (highest_y + 1 - min_y) in 9 bits.
         values = [max(0, min(511, (y + 1) - self._world_min_y)) for y in world_surface]
         return pack_data_array(values, 9)
 
+    def _chunk_column_ready_for_serverbound_move(self, player_state: dict, x: float, z: float) -> bool:
+        """When async placeholder chunks are in use, reject moves into columns that have not received real MAP_CHUNK."""
+        if not self._sched_placeholder_chunk_pipeline_active():
+            return True
+        cx = int(math.floor(float(x))) // 16
+        cz = int(math.floor(float(z))) // 16
+        rdy = player_state.get("_chunks_real_ready")
+        if not isinstance(rdy, set):
+            return False
+        return (cx, cz) in rdy
+
     def _apply_serverbound_position(self, payload: bytes, player_state: dict) -> None:
+        if player_state.get("_teleport_pending_id") is not None:
+            return
         if len(payload) < 25:
             return
-        player_state["x"] = struct.unpack(">d", payload[0:8])[0]
-        player_state["y"] = struct.unpack(">d", payload[8:16])[0]
-        player_state["z"] = struct.unpack(">d", payload[16:24])[0]
+        nx = struct.unpack(">d", payload[0:8])[0]
+        ny = struct.unpack(">d", payload[8:16])[0]
+        nz = struct.unpack(">d", payload[16:24])[0]
+        if not self._chunk_column_ready_for_serverbound_move(player_state, nx, nz):
+            self._maybe_send_chunk_gate_position_resync(player_state)
+            return
+        player_state["x"] = nx
+        player_state["y"] = ny
+        player_state["z"] = nz
         player_state["on_ground"] = (payload[24] & 1) != 0
 
     def _apply_serverbound_position_look(self, payload: bytes, player_state: dict) -> None:
+        if player_state.get("_teleport_pending_id") is not None:
+            return
         if len(payload) < 33:
             return
-        player_state["x"] = struct.unpack(">d", payload[0:8])[0]
-        player_state["y"] = struct.unpack(">d", payload[8:16])[0]
-        player_state["z"] = struct.unpack(">d", payload[16:24])[0]
+        nx = struct.unpack(">d", payload[0:8])[0]
+        ny = struct.unpack(">d", payload[8:16])[0]
+        nz = struct.unpack(">d", payload[16:24])[0]
+        if not self._chunk_column_ready_for_serverbound_move(player_state, nx, nz):
+            self._maybe_send_chunk_gate_position_resync(player_state)
+        else:
+            player_state["x"] = nx
+            player_state["y"] = ny
+            player_state["z"] = nz
         player_state["yaw"] = struct.unpack(">f", payload[24:28])[0]
         player_state["pitch"] = struct.unpack(">f", payload[28:32])[0]
         player_state["on_ground"] = (payload[32] & 1) != 0

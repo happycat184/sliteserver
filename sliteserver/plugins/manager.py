@@ -6,7 +6,7 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any, Callable
 
-from .api import Plugin, listen  # noqa: F401 — re-export for plugins
+from .api import Plugin, ServerAPI, listen  # noqa: F401 — re-export for plugins
 from .events import Event, PluginDisabledEvent, PluginEnabledEvent
 
 if TYPE_CHECKING:
@@ -60,6 +60,7 @@ class EventBus:
 class PluginManager:
     def __init__(self, server: "SLiteServer") -> None:
         self.server = server
+        self.app = ServerAPI(server)
         self.bus = EventBus()
         self._plugins: list[Plugin] = []
         self._registered_handlers: dict[Plugin, list[Callable[[Event], Any]]] = {}

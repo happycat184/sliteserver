@@ -18,6 +18,7 @@
   "validate_chunk_encoding": false,
   "world_dir": "world",
   "pregenerate_spawn": true,
+  "preload_saved_player_chunks": true,
   "spawn_radius_chunks": null,
   "tick_time_ms": 50,
   "max_game_packets_per_tick": 64,
@@ -55,5 +56,9 @@
   "mob_cap_monster": 28,
   "enable_multiprocessing": true,
   "four_process_mode": true,
-  "four_process_network_subprocess": false
+  "four_process_network_subprocess": false,
+  "scheduler_main_process": true,
+  "scheduler_chunk_placeholder_pipeline": true,
+  "scheduler_min_encode_workers": 5,
+  "scheduler_max_encode_workers": 12
 }
