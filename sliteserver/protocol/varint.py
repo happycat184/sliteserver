@@ -41,7 +41,7 @@ def decode_varint(sock: socket.socket) -> int:
     while True:
         raw = sock.recv(1)
         if not raw:
-            raise ConnectionError("Socket closed while decoding VarInt")
+            raise ConnectionError("Peer closed connection while reading packet length (VarInt)")
         byte = raw[0]
         result |= (byte & 0x7F) << (7 * num_read)
         num_read += 1

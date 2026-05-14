@@ -387,24 +387,36 @@ def relax_wire_powers(
     return new
 
 
+def redstone_can_ignite_tnt_at(world: FlatWorld, tx: int, ty: int, tz: int) -> bool:
+    """True if any 6-neighbor delivers non-zero redstone signal into the TNT cell (simplified)."""
+    for nx, ny, nz in all_neighbors(tx, ty, tz):
+        sid = world.block_state_at(nx, ny, nz)
+        if is_redstone_wire(sid) and wire_power_from_state(sid) > 0:
+            return True
+        if emitter_power_from_neighbor(world, nx, ny, nz, tx, ty, tz) > 0:
+            return True
+    return False
+
+
 def refresh_redstone_network(
     world: FlatWorld,
     origin: _POS,
     send_change: Callable[[int, int, int, int], None],
     log_detail: Optional[Callable[..., None]] = None,
-) -> tuple[int, frozenset[tuple[int, int]]]:
+) -> tuple[int, frozenset[tuple[int, int]], frozenset[tuple[int, int, int]]]:
     """
     After any block change at ``origin``, recompute connected redstone dust networks nearby.
 
     Propagation is capped by ``collect_wire_component`` (graph size / depth) and
     ``relax_wire_powers`` (iteration count). Calls ``send_change(x,y,z,new_state_id)`` for each
     wire cell whose state id changed.
-    Returns (wire cells updated, chunk columns (cx,cz) that received ``set_block_state``).
+    Returns (wire cells updated, chunk columns (cx,cz) that received ``set_block_state``,
+    wire cell positions whose **state id** changed).
     """
     seed_positions = seeds_near_change(*origin, radius=2)
     wire_seeds = [p for p in seed_positions if is_redstone_wire(world.block_state_at(*p))]
     if not wire_seeds:
-        return 0, frozenset()
+        return 0, frozenset(), frozenset()
 
     components: List[Set[_POS]] = []
     pending = set(wire_seeds)
@@ -424,6 +436,7 @@ def refresh_redstone_network(
 
     updates = 0
     chunk_cols: set[tuple[int, int]] = set()
+    wire_cells_changed: set[tuple[int, int, int]] = set()
     for comp in components:
         if log_detail:
             log_detail("redstone: component size=%d (event=%s)", len(comp), origin)
@@ -436,6 +449,7 @@ def refresh_redstone_network(
             if cur != new_sid:
                 world.set_block_state(x, y, z, new_sid)
                 chunk_cols.add((x >> 4, z >> 4))
+                wire_cells_changed.add((x, y, z))
                 send_change(x, y, z, new_sid)
                 updates += 1
                 if log_detail:
@@ -448,7 +462,7 @@ def refresh_redstone_network(
                         new_sid,
                         tp,
                     )
-    return updates, frozenset(chunk_cols)
+    return updates, frozenset(chunk_cols), frozenset(wire_cells_changed)
 
 
 def notify_block_neighbors(

@@ -23,7 +23,12 @@ from nbtlib import Byte, Compound, File, Float, Int, LongArray, String
 
 from .block_entity_nbt_util import append_audit_jsonl, json_to_compound, nbt_tag_to_jsonable
 from .config import ServerConfig
-from .redstone import notify_block_neighbors, refresh_redstone_network
+from .redstone import (
+    all_neighbors,
+    notify_block_neighbors,
+    redstone_can_ignite_tnt_at,
+    refresh_redstone_network,
+)
 from . import commands
 from .block_drops import drop_item_ids_for_block_state
 from .block_placement import (
@@ -119,6 +124,7 @@ from .protocol.packet_ids import (
     PLAY_CB_PLAYER_ABILITIES,
     PLAY_CB_SPAWN_ENTITY,
     PLAY_CB_POSITION,
+    PLAY_CB_RESPAWN,
     PLAY_CB_SPAWN_POSITION,
     PLAY_CB_UPDATE_TIME,
     PLAY_CB_UPDATE_HEALTH,
@@ -127,6 +133,7 @@ from .protocol.packet_ids import (
     PLAY_CB_WORLD_PARTICLES,
     PLAY_SB_KEEP_ALIVE,
     PLAY_SB_CHUNK_BATCH_RECEIVED,
+    PLAY_SB_CLIENT_COMMAND,
     PLAY_SB_BLOCK_DIG,
     PLAY_SB_USE_ENTITY,
     PLAY_SB_PING_REQUEST,
@@ -171,11 +178,12 @@ from .world import (
 )
 from .world_physics import (
     explosion_drop_rng,
+    explosion_ray_destroyed_blocks,
     is_explosion_proof,
     is_gravity_block,
     is_tnt_block,
-    iter_sphere_blocks,
     lowest_unsupported_gravity,
+    reachable_tnt_from_blast_seeds,
 )
 
 logging.basicConfig(
@@ -190,6 +198,7 @@ _PLAY_SB_PACKET_NAMES = {
     PLAY_SB_CHAT_COMMAND: "chat_command",
     PLAY_SB_CHAT_COMMAND_SIGNED: "chat_command_signed",
     PLAY_SB_CHAT_MESSAGE: "chat_message",
+    PLAY_SB_CLIENT_COMMAND: "client_command",
     PLAY_SB_KEEP_ALIVE: "keep_alive",
     PLAY_SB_POSITION: "position",
     PLAY_SB_POSITION_LOOK: "position_look",
@@ -353,6 +362,7 @@ _PLAY_PRIORITY_BLOCK_IDS = frozenset(
     {
         PLAY_SB_BLOCK_DIG,
         PLAY_SB_BLOCK_PLACE,
+        PLAY_SB_CLIENT_COMMAND,
         PLAY_SB_USE_ENTITY,
     }
 )
@@ -515,6 +525,8 @@ class SLiteServer:
         # Global falling_block entities (avoid colliding with per-player mob eid counters).
         self._falling_block_entities: list[dict] = []
         self._next_falling_entity_id = itertools.count(10_000_000)
+        self._primed_tnt_entities: list[dict] = []
+        self._next_primed_tnt_eid = itertools.count(20_000_000)
         self._sched_batch_seq = itertools.count(1)
         self._sched_pending_batches: dict[int, tuple[PacketCodec, dict, int]] = {}
         self._sched_chunk_drainer_started = False
@@ -881,7 +893,10 @@ class SLiteServer:
                     pr = _game_packet_priority(packet_id)
                     inbound_priority.put((pr, next(seq_it), (packet_id, payload)))
         except (ConnectionError, EOFError, OSError, ValueError) as exc:
-            logging.info("Play network recv ended (%s): %s", player_name, exc)
+            if isinstance(exc, ConnectionError):
+                logging.info("Play network recv ended (%s): client disconnected (%s)", player_name, exc)
+            else:
+                logging.info("Play network recv ended (%s): %s", player_name, exc)
         finally:
             stop_recv.set()
             for qname, q in (
@@ -1068,6 +1083,8 @@ class SLiteServer:
                             self._apply_serverbound_flying(payload, player_state)
                         elif packet_id == PLAY_SB_TELEPORT_CONFIRM:
                             self._handle_teleport_confirm(payload, player_state)
+                        elif packet_id == PLAY_SB_CLIENT_COMMAND:
+                            self._handle_client_command(codec, payload, player_state)
                         elif packet_id == PLAY_SB_ABILITIES:
                             self._handle_serverbound_abilities(codec, payload, player_state)
                         elif packet_id == PLAY_SB_PLAYER_INPUT:
@@ -1381,6 +1398,22 @@ class SLiteServer:
                     )
                 )
             self._play_game_loop(play_codec, player_name, player_state, inbound_priority, stop_recv)
+        except Exception:
+            logging.getLogger("sliteserver.play").exception(
+                "===============================================================",
+                "=    The server has been crashed. please report to SlitServer =",
+                "===============================================================",
+                "=    Player: ", player_name,
+                "=    Player UUID: ", player_state["player_uuid"],
+                "=    Player IP: ", player_state["player_ip"],
+                "=    Player Port: ", player_state["player_port"],
+                "=    Player Version: ", player_state["player_version"],
+                "=    Player Protocol: ", player_state["player_protocol"],
+                "=    Player Language: ", player_state["player_language"],
+                "=    Player View Distance: ", player_state["player_view_distance"],
+                "=    Player Simulation Distance: ", player_state["player_simulation_distance"],
+                
+            )
         finally:
             if self.plugin_manager is not None:
                 try:
@@ -1431,8 +1464,15 @@ class SLiteServer:
         body += codec.write_bool(False)  # reducedDebugInfo
         body += codec.write_bool(True)  # enableRespawnScreen
         body += codec.write_bool(False)  # doLimitedCrafting
-        body += codec.write_varint(0)  # SpawnInfo.dimension (id in dimension_type registry)
-        body += codec.write_identifier("minecraft:overworld")  # SpawnInfo.name
+        body += self._encode_play_spawn_info(codec, player_state)
+        body += codec.write_bool(False)  # enforcesSecureChat
+        codec.send_packet(PLAY_CB_LOGIN, bytes(body))
+
+    def _encode_play_spawn_info(self, codec: PacketCodec, player_state: dict) -> bytes:
+        """SpawnInfo section shared by login and respawn (dimension … seaLevel)."""
+        body = bytearray()
+        body += codec.write_varint(0)  # dimension id in dimension_type registry
+        body += codec.write_identifier("minecraft:overworld")
         body += struct.pack(">q", 0)  # hashedSeed
         gm_raw = str(player_state.get("gamemode", self.config.default_gamemode)).lower()
         gm = gm_raw if gm_raw in _GAMEMODE_TO_BYTE else self.config.default_gamemode
@@ -1443,8 +1483,61 @@ class SLiteServer:
         body += codec.write_bool(False)  # death optional absent
         body += codec.write_varint(0)  # portalCooldown
         body += codec.write_varint(63)  # seaLevel
-        body += codec.write_bool(False)  # enforcesSecureChat
-        codec.send_packet(PLAY_CB_LOGIN, bytes(body))
+        return bytes(body)
+
+    def _handle_client_command(self, codec: PacketCodec, payload: bytes, player_state: dict) -> None:
+        """``client_command``: action 0 = perform respawn (1.21.4)."""
+        try:
+            stream = io.BytesIO(payload)
+            action = PacketCodec.read_varint(stream)
+        except Exception:
+            return
+        if action != 0:
+            return
+        self._apply_player_respawn(codec, player_state)
+
+    def _apply_player_respawn(self, codec: PacketCodec, player_state: dict) -> None:
+        """Respawn at default world spawn (matches fresh join); closes client death screen."""
+        if bool(self.config.hardcore):
+            return
+        with self._world_lock:
+            sx = 0.0
+            sz = 0.0
+            sy = float(self._world.height_at(0, 0) + 2)
+        player_state["x"] = sx
+        player_state["y"] = sy
+        player_state["z"] = sz
+        player_state["on_ground"] = False
+        player_state["health"] = 20.0
+        player_state["food"] = 20
+        player_state["saturation"] = 5.0
+        player_state["exhaustion"] = 0.0
+        player_state["_starvation_accum"] = 0.0
+        player_state["_iframes_until"] = 0.0
+        player_state["last_chunk_x"] = -999999
+        player_state["last_chunk_z"] = -999999
+        player_state["_chunk_sync_deferred"] = True
+
+        rb = bytearray(self._encode_play_spawn_info(codec, player_state))
+        rb.append(0)  # copyMetadata (u8)
+        codec.send_packet(PLAY_CB_RESPAWN, bytes(rb))
+
+        bx = int(math.floor(sx))
+        byi = int(math.floor(sy))
+        bz = int(math.floor(sz))
+        self._send_spawn_position(codec, bx, byi, bz)
+        self._send_update_view_position(codec, bx // 16, bz // 16)
+        self._send_initial_position(
+            codec,
+            player_state,
+            sx,
+            sy,
+            sz,
+            float(player_state.get("yaw", 0.0)),
+            float(player_state.get("pitch", 0.0)),
+        )
+        self._send_player_abilities(codec, player_state)
+        self._send_health_and_experience(codec, player_state)
 
     def _send_start_waiting_chunks_event(self, codec: PacketCodec) -> None:
         body = struct.pack(">Bf", 13, 0.0)
@@ -2430,7 +2523,7 @@ class SLiteServer:
             else:
                 assert codec is not None
                 self._send_block_change(codec, x, y, z, new_state)
-            if self.config.log_block_updates:
+            if self.config.log_block_updates and (prev != new_state or reason != "dig"):
                 logging.getLogger("sliteserver.block").info(
                     "%s (%d,%d,%d) state %d -> %d",
                     reason,
@@ -2440,7 +2533,9 @@ class SLiteServer:
                     prev,
                     new_state,
                 )
-            rs_chunks = self._after_block_change(codec, x, y, z, broadcast_all=broadcast_all)
+            rs_chunks = self._after_block_change(
+                codec, x, y, z, broadcast_all=broadcast_all, player_state=player_state
+            )
             wd = self.world_directory()
             affected: set[tuple[int, int]] = {(x // 16, z // 16)} | set(rs_chunks)
             affected |= self._fluid_side_effects(
@@ -2590,7 +2685,9 @@ class SLiteServer:
                 assert codec is not None
                 self._send_block_change(codec, bx, by, bz, AIR_STATE)
             touched: set[tuple[int, int]] = {(bx // 16, bz // 16)}
-            rs_chunks = self._after_block_change(codec, bx, by, bz, broadcast_all=broadcast_all)
+            rs_chunks = self._after_block_change(
+                codec, bx, by, bz, broadcast_all=broadcast_all, player_state=player_state
+            )
             touched.update(rs_chunks)
             touched |= self._fluid_side_effects(
                 codec, bx, by, bz, prev, AIR_STATE, broadcast_all=broadcast_all
@@ -2611,7 +2708,46 @@ class SLiteServer:
                     return c, s
         return None, None
 
-    def _land_falling_block_ent(self, ent: dict, cx: int, place_y: int, cz: int, wd: Path) -> None:
+    def _resolve_falling_block_place_y(self, cx: int, cz: int, by_cell: int) -> int | None:
+        """Air cell above collision row with solid below; tolerates float error and thin gaps."""
+        preferred = by_cell + 1
+        scan_order = (
+            preferred,
+            preferred + 1,
+            preferred - 1,
+            preferred + 2,
+            preferred - 2,
+        )
+        for y in scan_order:
+            if y < self._world_min_y or y > self._world.max_y:
+                continue
+            if self._world.block_state_at(cx, y, cz) != AIR_STATE:
+                continue
+            below = self._world.block_state_at(cx, y - 1, cz)
+            if y == self._world_min_y:
+                if below != AIR_STATE:
+                    return y
+                continue
+            if below != AIR_STATE:
+                return y
+        y0 = max(self._world_min_y + 1, min(preferred, self._world.max_y))
+        for y in range(y0, min(self._world.max_y, y0 + 8) + 1):
+            if self._world.block_state_at(cx, y, cz) != AIR_STATE:
+                continue
+            if self._world.block_state_at(cx, y - 1, cz) != AIR_STATE:
+                return y
+        for y in range(y0 - 1, max(self._world_min_y + 1, y0 - 8) - 1, -1):
+            if y < self._world_min_y or y > self._world.max_y:
+                continue
+            if self._world.block_state_at(cx, y, cz) != AIR_STATE:
+                continue
+            if y <= self._world_min_y:
+                continue
+            if self._world.block_state_at(cx, y - 1, cz) != AIR_STATE:
+                return y
+        return None
+
+    def _land_falling_block_ent(self, ent: dict, cx: int, by_cell: int, cz: int, wd: Path) -> None:
         """Destroy entity packet, place block or drop items, then settle column again."""
         eid = int(ent["eid"])
         sid = int(ent["block_state"])
@@ -2620,7 +2756,8 @@ class SLiteServer:
         ps = ent.get("player_state")
         dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
         self._send_play_packet_targeted(codec, bc, ps, PLAY_CB_ENTITY_DESTROY, dbuf)
-        if self._world_min_y <= place_y <= self._world.max_y and self._world.block_state_at(cx, place_y, cz) == AIR_STATE:
+        place_y = self._resolve_falling_block_place_y(cx, cz, by_cell)
+        if place_y is not None:
             self._world.set_block_state(cx, place_y, cz, sid)
             if bc:
                 self._send_block_change_all_players(cx, place_y, cz, sid)
@@ -2628,7 +2765,7 @@ class SLiteServer:
                 if codec is not None:
                     self._send_block_change(codec, cx, place_y, cz, sid)
             touched: set[tuple[int, int]] = {(cx // 16, cz // 16)}
-            rs_chunks = self._after_block_change(codec, cx, place_y, cz, broadcast_all=bc)
+            rs_chunks = self._after_block_change(codec, cx, place_y, cz, broadcast_all=bc, player_state=ps)
             touched.update(rs_chunks)
             touched |= self._fluid_side_effects(
                 codec, cx, place_y, cz, AIR_STATE, sid, broadcast_all=bc
@@ -2637,7 +2774,7 @@ class SLiteServer:
         elif self.config.block_item_drops:
             dcodec, dps = self._codec_for_falling_drops(ent)
             if dcodec is not None and dps is not None:
-                dy = max(self._world_min_y, min(self._world.max_y, place_y))
+                dy = max(self._world_min_y, min(self._world.max_y, by_cell + 1))
                 self._spawn_block_drop_items(dcodec, dps, cx, dy, cz, sid)
         self._enqueue_falling_column_after_air_unlocked(
             codec, cx, cz, broadcast_all=bc, player_state=ps
@@ -2647,9 +2784,9 @@ class SLiteServer:
         """Integrate vertical motion for global falling_block entities (caller not holding ``_world_lock``)."""
         if dt <= 0:
             return
-        # Minecraft Y is up; downward motion needs negative vy (gravity reduces vy each tick).
         g = 32.0
         scale = 4096
+        max_sub = 0.04
         wd = self.world_directory()
         with self._world_lock:
             if not self._falling_block_entities:
@@ -2657,56 +2794,67 @@ class SLiteServer:
             pending = self._falling_block_entities
             self._falling_block_entities = []
             for ent in pending:
-                vy = float(ent["vy"]) - g * dt
-                ent["vy"] = vy
-                ny = float(ent["y"]) + vy * dt
-                nx_f = float(ent["x"])
-                nz_f = float(ent["z"])
-                cx = int(math.floor(nx_f))
-                cz = int(math.floor(nz_f))
-                if ny < float(self._world_min_y) - 8.0:
-                    eid = int(ent["eid"])
-                    dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
-                    self._send_play_packet_targeted(
-                        ent.get("codec"),
-                        bool(ent.get("broadcast_all")),
-                        ent.get("player_state"),
-                        PLAY_CB_ENTITY_DESTROY,
-                        dbuf,
-                    )
-                    if self.config.block_item_drops:
-                        dcodec, dps = self._codec_for_falling_drops(ent)
-                        if dcodec is not None and dps is not None:
-                            self._spawn_block_drop_items(
-                                dcodec,
-                                dps,
-                                cx,
-                                max(self._world_min_y, int(ent["y"])),
-                                cz,
-                                int(ent["block_state"]),
-                            )
-                    self._enqueue_falling_column_after_air_unlocked(
-                        ent.get("codec"),
-                        cx,
-                        cz,
-                        broadcast_all=bool(ent.get("broadcast_all")),
-                        player_state=ent.get("player_state"),
-                    )
+                t_rem = float(dt)
+                landed = False
+                void_drop = False
+                oy0 = float(ent["y"])
+                while t_rem > 1e-9:
+                    sub = min(t_rem, max_sub)
+                    t_rem -= sub
+                    vy = float(ent["vy"]) - g * sub
+                    ent["vy"] = vy
+                    ny = float(ent["y"]) + vy * sub
+                    nx_f = float(ent["x"])
+                    nz_f = float(ent["z"])
+                    cx = int(math.floor(nx_f))
+                    cz = int(math.floor(nz_f))
+                    if ny < float(self._world_min_y) - 8.0:
+                        eid = int(ent["eid"])
+                        dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
+                        self._send_play_packet_targeted(
+                            ent.get("codec"),
+                            bool(ent.get("broadcast_all")),
+                            ent.get("player_state"),
+                            PLAY_CB_ENTITY_DESTROY,
+                            dbuf,
+                        )
+                        if self.config.block_item_drops:
+                            dcodec, dps = self._codec_for_falling_drops(ent)
+                            if dcodec is not None and dps is not None:
+                                self._spawn_block_drop_items(
+                                    dcodec,
+                                    dps,
+                                    cx,
+                                    max(self._world_min_y, int(ent["y"])),
+                                    cz,
+                                    int(ent["block_state"]),
+                                )
+                        self._enqueue_falling_column_after_air_unlocked(
+                            ent.get("codec"),
+                            cx,
+                            cz,
+                            broadcast_all=bool(ent.get("broadcast_all")),
+                            player_state=ent.get("player_state"),
+                        )
+                        void_drop = True
+                        break
+                    by_cell = int(math.floor(ny - 0.5))
+                    rest_ey: float | None = None
+                    if self._world_min_y <= by_cell <= self._world.max_y:
+                        st = self._world.block_state_at(cx, by_cell, cz)
+                        if st != AIR_STATE:
+                            rest_ey = float(by_cell) + 1.5
+                    if rest_ey is not None and ny <= rest_ey + 1e-3:
+                        self._land_falling_block_ent(ent, cx, by_cell, cz, wd)
+                        landed = True
+                        break
+                    ent["y"] = ny
+                if void_drop or landed:
                     continue
-                by_cell = int(math.floor(ny - 0.5))
-                rest_ey: float | None = None
-                if self._world_min_y <= by_cell <= self._world.max_y:
-                    st = self._world.block_state_at(cx, by_cell, cz)
-                    if st != AIR_STATE:
-                        rest_ey = float(by_cell) + 1.5
-                if rest_ey is not None and ny <= rest_ey + 1e-3:
-                    place_y = by_cell + 1
-                    self._land_falling_block_ent(ent, cx, place_y, cz, wd)
-                    continue
-                oy = float(ent["y"])
-                ent["y"] = ny
+                oy = oy0
+                ent_y = float(ent["y"])
                 oyi = int(round(oy * scale))
-                nyi = int(round(ny * scale))
+                nyi = int(round(ent_y * scale))
                 dyi = nyi - oyi
                 if dyi != 0 and abs(dyi) <= 32767:
                     pkt = (
@@ -2733,6 +2881,244 @@ class SLiteServer:
         if not names or mine != names[0]:
             return
         self._tick_falling_blocks(dt)
+        self._tick_primed_tnt_entities(dt)
+
+    def _integrate_primed_tnt_motion_unlocked(self, ent: dict, dt: float) -> None:
+        """Gravity + floor collision for primed TNT; updates ``x,y,z`` (caller holds ``_world_lock``)."""
+        if dt <= 0:
+            return
+        g = 32.0
+        scale = 4096
+        max_sub = 0.04
+        ox0 = float(ent["x"])
+        oy0 = float(ent["y"])
+        oz0 = float(ent["z"])
+        t_rem = float(dt)
+        while t_rem > 1e-9:
+            sub = min(t_rem, max_sub)
+            t_rem -= sub
+            vx = float(ent.get("vx", 0.0))
+            vy = float(ent.get("vy", 0.0)) - g * sub
+            vz = float(ent.get("vz", 0.0))
+            nx = float(ent["x"]) + vx * sub
+            ny = float(ent["y"]) + vy * sub
+            nz = float(ent["z"]) + vz * sub
+            cx = int(math.floor(nx))
+            cz = int(math.floor(nz))
+            by_cell = int(math.floor(ny - 0.5))
+            rest_ey: float | None = None
+            if self._world_min_y <= by_cell <= self._world.max_y:
+                st = self._world.block_state_at(cx, by_cell, cz)
+                if st != AIR_STATE:
+                    rest_ey = float(by_cell) + 1.5
+            if rest_ey is not None and ny <= rest_ey + 1e-3:
+                ny = rest_ey + 1e-3
+                vy = 0.0
+                vx *= 0.65
+                vz *= 0.65
+            if ny < float(self._world_min_y) - 8.0:
+                ny = float(self._world_min_y) - 7.9
+                vy = 0.0
+            ent["x"], ent["y"], ent["z"] = nx, ny, nz
+            ent["vx"], ent["vy"], ent["vz"] = vx, vy, vz
+
+        if not ent.get("spawned"):
+            return
+        dxi = int(round((float(ent["x"]) - ox0) * scale))
+        dyi = int(round((float(ent["y"]) - oy0) * scale))
+        dzi = int(round((float(ent["z"]) - oz0) * scale))
+        if dxi == 0 and dyi == 0 and dzi == 0:
+            return
+        if max(abs(dxi), abs(dyi), abs(dzi)) > 32767:
+            return
+        eid = int(ent["eid"])
+        pkt = (
+            PacketCodec.write_varint(eid)
+            + struct.pack(">hhh", dxi, dyi, dzi)
+            + PacketCodec.write_bool(True)
+        )
+        self._send_play_packet_targeted(
+            ent.get("codec"),
+            bool(ent.get("broadcast_all")),
+            ent.get("player_state"),
+            PLAY_CB_REL_ENTITY_MOVE,
+            pkt,
+        )
+
+    def _tick_primed_tnt_entities(self, dt: float) -> None:
+        """Fuse + motion for global ``minecraft:tnt``; explode at current entity position."""
+        if dt <= 0:
+            return
+        to_explode: list[dict] = []
+        with self._world_lock:
+            if not self._primed_tnt_entities:
+                return
+            pending = self._primed_tnt_entities
+            self._primed_tnt_entities = []
+            for ent in pending:
+                self._integrate_primed_tnt_motion_unlocked(ent, dt)
+                ent["fuse"] = float(ent.get("fuse", 4.0)) - dt
+                if ent["fuse"] > 0:
+                    self._primed_tnt_entities.append(ent)
+                else:
+                    to_explode.append(ent)
+        for ent in to_explode:
+            if ent.get("spawned"):
+                eid = int(ent["eid"])
+                dbuf = PacketCodec.write_varint(1) + PacketCodec.write_varint(eid)
+                self._send_play_packet_targeted(
+                    ent.get("codec"),
+                    bool(ent.get("broadcast_all")),
+                    ent.get("player_state"),
+                    PLAY_CB_ENTITY_DESTROY,
+                    dbuf,
+                )
+            dps = ent.get("drop_player_state")
+            self._explosion_at(
+                (float(ent["x"]), float(ent["y"]), float(ent["z"])),
+                4.0,
+                drop_player_state=dps if isinstance(dps, dict) else None,
+                drop_decay=0.0,
+            )
+
+    def _append_primed_tnt_entity(
+        self,
+        tx: int,
+        ty: int,
+        tz: int,
+        *,
+        codec: PacketCodec | None,
+        broadcast_all: bool,
+        player_state: dict | None,
+        drop_player_state: dict | None,
+    ) -> None:
+        eid = next(self._next_primed_tnt_eid)
+        ex = float(tx) + 0.5
+        ey = float(ty) + 0.5
+        ez = float(tz) + 0.5
+        entries = entity_type_registry_entries()
+        spawned = False
+        if entries and "minecraft:tnt" in entries:
+            tid = entries.index("minecraft:tnt")
+            body = bytearray()
+            body += PacketCodec.write_varint(eid)
+            body += PacketCodec.write_uuid(uuid.uuid4())
+            body += PacketCodec.write_varint(tid)
+            body += struct.pack(">ddd", ex, ey, ez)
+            body += struct.pack(">bbb", 0, 0, 0)
+            body += PacketCodec.write_varint(0)
+            body += struct.pack(">hhh", 0, 0, 0)
+            self._send_play_packet_targeted(
+                codec, broadcast_all, player_state, PLAY_CB_SPAWN_ENTITY, bytes(body)
+            )
+            meta = PacketCodec.write_varint(eid) + b"\xff"
+            self._send_play_packet_targeted(
+                codec, broadcast_all, player_state, PLAY_CB_ENTITY_METADATA, meta
+            )
+            spawned = True
+        dps = drop_player_state if drop_player_state is not None else player_state
+        rec = {
+            "eid": eid,
+            "spawned": spawned,
+            "x": ex,
+            "y": ey,
+            "z": ez,
+            "vx": (random.random() - 0.5) * 0.08,
+            "vy": random.random() * 0.1 + 0.02,
+            "vz": (random.random() - 0.5) * 0.08,
+            "fuse": 4.0,
+            "broadcast_all": broadcast_all,
+            "codec": codec,
+            "player_state": player_state,
+            "drop_player_state": dps,
+        }
+        with self._world_lock:
+            self._primed_tnt_entities.append(rec)
+
+    def _prime_tnt_at_block(
+        self,
+        tx: int,
+        ty: int,
+        tz: int,
+        *,
+        codec: PacketCodec | None,
+        broadcast_all: bool,
+        player_state: dict | None,
+        drop_player_state: dict | None,
+        consume_flint_hotbar: bool = False,
+    ) -> None:
+        """Remove TNT block, spawn primed entity for all viewers, start fuse (global tick)."""
+        with self._world_lock:
+            if not is_tnt_block(self._world.block_state_at(tx, ty, tz)):
+                return
+        self._commit_world_block_change(
+            codec,
+            tx,
+            ty,
+            tz,
+            AIR_STATE,
+            "prime_tnt",
+            player_state=player_state,
+            broadcast_all=broadcast_all,
+            skip_gravity=True,
+        )
+        self._append_primed_tnt_entity(
+            tx,
+            ty,
+            tz,
+            codec=codec,
+            broadcast_all=broadcast_all,
+            player_state=player_state,
+            drop_player_state=drop_player_state,
+        )
+        if consume_flint_hotbar and player_state is not None and codec is not None:
+            gm = player_state.get("gamemode")
+            if gm in ("survival", "adventure"):
+                sel = int(player_state["selected_hotbar"]) % 9
+                hid = player_state["hotbar_item_id"][sel]
+                if hid is not None:
+                    cnt = int(player_state["hotbar_item_count"][sel])
+                    if cnt <= 1:
+                        player_state["hotbar_item_id"][sel] = None
+                        player_state["hotbar_item_count"][sel] = 0
+                    else:
+                        player_state["hotbar_item_count"][sel] = cnt - 1
+                    self._send_hotbar_set_slot(codec, player_state, sel)
+
+    def _try_redstone_ignite_adjacent_tnt(
+        self,
+        codec: PacketCodec | None,
+        broadcast_all: bool,
+        player_state: dict | None,
+        origin: tuple[int, int, int],
+        wire_changed: frozenset[tuple[int, int, int]],
+    ) -> None:
+        ox, oy, oz = origin
+        seeds: set[tuple[int, int, int]] = {(ox, oy, oz)} | set(wire_changed)
+        scan: set[tuple[int, int, int]] = set()
+        for p in seeds:
+            scan.add(p)
+            px, py, pz = p
+            for n in all_neighbors(px, py, pz):
+                scan.add(n)
+        targets: list[tuple[int, int, int]] = []
+        with self._world_lock:
+            for tx, ty, tz in scan:
+                if not is_tnt_block(self._world.block_state_at(tx, ty, tz)):
+                    continue
+                if redstone_can_ignite_tnt_at(self._world, tx, ty, tz):
+                    targets.append((tx, ty, tz))
+        dps = player_state if isinstance(player_state, dict) else None
+        for tx, ty, tz in sorted(targets):
+            self._prime_tnt_at_block(
+                tx,
+                ty,
+                tz,
+                codec=codec,
+                broadcast_all=broadcast_all,
+                player_state=player_state,
+                drop_player_state=dps,
+            )
 
     def _broadcast_explosion_particles(self, x: float, y: float, z: float) -> None:
         """Best-effort explosion particle burst to every play connection."""
@@ -2769,7 +3155,7 @@ class SLiteServer:
         drop_player_state: dict | None,
         drop_decay: float = 0.0,
     ) -> None:
-        """Destroy blocks in a sphere, drops, gravity settle, particle + damage nearby players."""
+        """Ray-sampled explosion, chain-prime TNT, drops, gravity settle, particles + player damage."""
         cx = int(math.floor(centre[0]))
         cy = int(math.floor(centre[1]))
         cz = int(math.floor(centre[2]))
@@ -2777,21 +3163,48 @@ class SLiteServer:
         columns: set[tuple[int, int]] = set()
         to_break: list[tuple[int, int, int, int]] = []
         wd = self.world_directory()
+        power = max(1.0, float(blast_radius))
         with self._world_lock:
-            for bx, by, bz in iter_sphere_blocks(cx, cy, cz, blast_radius):
+            hits = explosion_ray_destroyed_blocks(
+                self._world,
+                cx,
+                cy,
+                cz,
+                power,
+                rng,
+                self._world_min_y,
+                self._world.max_y,
+            )
+            seed_cells = {(bx, by, bz) for bx, by, bz, _ in hits}
+            tnt_cells = reachable_tnt_from_blast_seeds(
+                self._world, seed_cells, self._world_min_y, self._world.max_y
+            )
+            for tx, ty, tz in sorted(tnt_cells):
+                self._prime_tnt_at_block(
+                    tx,
+                    ty,
+                    tz,
+                    codec=None,
+                    broadcast_all=True,
+                    player_state=None,
+                    drop_player_state=drop_player_state,
+                )
+            for bx, by, bz, _sid in hits:
+                if (bx, by, bz) in tnt_cells:
+                    continue
                 sid = self._world.block_state_at(bx, by, bz)
                 if sid == AIR_STATE or is_explosion_proof(sid):
                     continue
-                to_break.append((bx, by, bz, sid))
-            random.shuffle(to_break)
-            for bx, by, bz, sid in to_break:
                 self._world.set_block_state(bx, by, bz, AIR_STATE)
                 self._send_block_change_all_players(bx, by, bz, AIR_STATE)
-                rs_chunks = self._after_block_change(None, bx, by, bz, broadcast_all=True)
+                rs_chunks = self._after_block_change(
+                    None, bx, by, bz, broadcast_all=True, player_state=None
+                )
                 touched: set[tuple[int, int]] = {(bx // 16, bz // 16)} | set(rs_chunks)
                 touched |= self._fluid_side_effects(None, bx, by, bz, sid, AIR_STATE, broadcast_all=True)
                 self._flush_chunk_columns_after_edit(wd, touched)
                 columns.add((bx, bz))
+                to_break.append((bx, by, bz, sid))
             for col_x, col_z in columns:
                 self._enqueue_falling_column_after_air_unlocked(
                     None, col_x, col_z, broadcast_all=True, player_state=None
@@ -2802,6 +3215,7 @@ class SLiteServer:
         if self.config.block_item_drops and drop_player_state is not None:
             drop_codec = drop_player_state.get("_codec")
             if drop_codec is not None:
+                random.shuffle(to_break)
                 for bx, by, bz, sid in to_break:
                     if not explosion_drop_rng(rng, drop_decay):
                         continue
@@ -2842,56 +3256,24 @@ class SLiteServer:
         ty: int,
         tz: int,
     ) -> None:
-        """Remove TNT block and start a short fuse (tracked on this player's entity list)."""
-        self._commit_world_block_change(
-            codec,
+        """Flint / fire-charge: remove TNT block, spawn primed entity, consume durability stack."""
+        self._prime_tnt_at_block(
             tx,
             ty,
             tz,
-            AIR_STATE,
-            "prime_tnt",
-            player_state=player_state,
+            codec=codec,
             broadcast_all=False,
+            player_state=player_state,
+            drop_player_state=player_state,
+            consume_flint_hotbar=True,
         )
-        player_state.setdefault("_world_entities", []).append(
-            {
-                "kind": "primed_tnt",
-                "x": float(tx) + 0.5,
-                "y": float(ty),
-                "z": float(tz) + 0.5,
-                "fuse": 4.0,
-            }
-        )
-        gm = player_state.get("gamemode")
-        if gm in ("survival", "adventure"):
-            sel = int(player_state["selected_hotbar"]) % 9
-            hid = player_state["hotbar_item_id"][sel]
-            if hid is not None:
-                cnt = int(player_state["hotbar_item_count"][sel])
-                if cnt <= 1:
-                    player_state["hotbar_item_id"][sel] = None
-                    player_state["hotbar_item_count"][sel] = 0
-                else:
-                    player_state["hotbar_item_count"][sel] = cnt - 1
-                self._send_hotbar_set_slot(codec, player_state, sel)
 
-    def _tick_physics_entities(self, codec: PacketCodec, player_state: dict, dt: float) -> None:
+    def _tick_physics_entities(
+        self, _codec: PacketCodec, _player_state: dict, dt: float
+    ) -> None:
+        """Primed TNT is simulated globally (see ``_tick_primed_tnt_entities``)."""
         if dt <= 0:
             return
-        kept: list[dict] = []
-        for ent in player_state.get("_world_entities") or []:
-            if ent.get("kind") == "primed_tnt":
-                ent["fuse"] = float(ent.get("fuse", 4.0)) - dt
-                if ent["fuse"] <= 0:
-                    self._explosion_at(
-                        (float(ent["x"]), float(ent["y"]), float(ent["z"])),
-                        4.0,
-                        drop_player_state=player_state,
-                        drop_decay=0.0,
-                    )
-                    continue
-            kept.append(ent)
-        player_state["_world_entities"] = kept
 
     def _fluid_side_effects(
         self,
@@ -2951,6 +3333,7 @@ class SLiteServer:
         z: int,
         *,
         broadcast_all: bool = False,
+        player_state: dict | None = None,
     ) -> frozenset[tuple[int, int]]:
         log_rs = logging.getLogger("sliteserver.redstone")
         detail_fn = log_rs.debug if self.config.log_redstone_detail else None
@@ -2968,9 +3351,12 @@ class SLiteServer:
                 assert codec is not None
                 self._send_block_change(codec, px, py, pz, sid)
 
-        n, rs_chunks = refresh_redstone_network(self._world, (x, y, z), send_wire, detail_fn)
+        n, rs_chunks, wire_changed = refresh_redstone_network(self._world, (x, y, z), send_wire, detail_fn)
         if n > 0:
             log_rs.info("Redstone: %d dust cell(s) refreshed after change at (%d,%d,%d)", n, x, y, z)
+        self._try_redstone_ignite_adjacent_tnt(
+            codec, broadcast_all, player_state, (x, y, z), wire_changed
+        )
         return rs_chunks
 
     @staticmethod
@@ -3020,6 +3406,9 @@ class SLiteServer:
             )
             pm.dispatch(ev)
             if ev.cancelled:
+                return
+        with self._world_lock:
+            if self._world.block_state_at(x, y, z) == AIR_STATE:
                 return
         self._commit_world_block_change(codec, x, y, z, 0, "dig", player_state=player_state)
 
